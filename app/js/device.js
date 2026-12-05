@@ -4,12 +4,23 @@
 // ses propres clés localStorage, sans jamais toucher au code appareil réel.
 const CLE_CODE_APPAREIL = (typeof CLE_CODE_APPAREIL_OVERRIDE !== 'undefined') ? CLE_CODE_APPAREIL_OVERRIDE : 'mobilierUrbain_codeAppareil';
 
+// localStorage peut lever une exception dans certains contextes restreints
+// (navigation privée sur d'anciens navigateurs, stockage bloqué) — relecture V3, F12.
 function getCodeAppareil() {
-  return localStorage.getItem(CLE_CODE_APPAREIL);
+  try {
+    return localStorage.getItem(CLE_CODE_APPAREIL);
+  } catch (e) {
+    return null;
+  }
 }
 
 function setCodeAppareil(code) {
-  localStorage.setItem(CLE_CODE_APPAREIL, code);
+  try {
+    localStorage.setItem(CLE_CODE_APPAREIL, code);
+  } catch (e) {
+    console.error('Échec de l\'enregistrement du code appareil :', e);
+    afficherBanniereErreur('Impossible de mémoriser le code appareil sur cet appareil (stockage local bloqué ?) — il sera redemandé à chaque ouverture.');
+  }
 }
 
 function codeAppareilValide(code) {
@@ -40,7 +51,17 @@ function genererUid() {
   }
 
   const genererDepuisCompteur = () => {
-    const compteur = parseInt(localStorage.getItem(CLE_COMPTEUR_LOCAL) || '0', 10) + 1;
+    // Une valeur corrompue (« abc ») donnerait NaN, enregistré tel quel : tous
+    // les uid suivants vaudraient « XX-NaN » et s'écraseraient mutuellement,
+    // silencieusement (relecture V3, F12). On refuse plutôt que de deviner : un
+    // compteur « recalé » à zéro ferait entrer les nouveaux uid en collision
+    // avec ceux déjà exportés (cf. §3bis).
+    const valeur = localStorage.getItem(CLE_COMPTEUR_LOCAL);
+    const precedent = valeur === null ? 0 : Number(valeur);
+    if (!Number.isInteger(precedent) || precedent < 0) {
+      throw new Error('Compteur local invalide');
+    }
+    const compteur = precedent + 1;
     localStorage.setItem(CLE_COMPTEUR_LOCAL, String(compteur));
     return `${code}-${String(compteur).padStart(3, '0')}`;
   };

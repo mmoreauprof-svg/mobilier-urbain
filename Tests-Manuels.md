@@ -330,8 +330,8 @@ Vérifie : §6.6 (ergonomie des panneaux), §6.6bis (raccourcis clavier) — **P
    → **Attendu** : le panneau « Nouveau mobilier urbain » s'ouvre, comme un clic sur « + Mobilier ».
 2. Observer où se trouve le focus clavier à l'ouverture.
    → **Attendu** : le bouton « Enregistrer » a le focus (contour/halo visible), pas la liste Type.
-3. Appuyer successivement sur les touches **1** à **5**, sans rien cliquer.
-   → **Attendu** : la liste « Type » change à chaque touche, dans l'ordre Banc (1), Corbeille (2), Distributeur de sacs (3), Arrêt de bus (4), Abri bus (5).
+3. Appuyer successivement sur les touches **1** à **8**, sans rien cliquer.
+   → **Attendu** : la liste « Type » change à chaque touche, dans l'ordre Banc (1), Corbeille (2), Distributeur de sacs (3), Arrêt de bus (4), Abri bus (5), Recyclage verre (6), Recyclage électronique (7), Recyclage autre (8).
 4. Appuyer sur **Entrée**.
    → **Attendu** : le panneau se ferme, l'objet est enregistré avec le type sélectionné à l'étape 3.
 5. Appuyer de nouveau sur **M**.
@@ -355,6 +355,8 @@ Vérifie : §6.1quinquies.
    → **Attendu** : la carte se recentre immédiatement sur la position GPS actuelle, **au même niveau de zoom** qu'avant le clic (pas de réinitialisation du zoom).
 3. Sans aucune position GPS disponible (géolocalisation refusée ou coupée), cliquer « Recentrer ».
    → **Attendu** : la bannière rouge « Position GPS indisponible — impossible de recentrer la carte. » s'affiche ; la carte ne bouge pas.
+4. Avec une position GPS ancienne (couper la géolocalisation après un premier relevé, attendre plus d'une minute — cf. Erreur 9), cliquer « Recentrer ».
+   → **Attendu** : la carte se recentre bien sur la dernière position connue **et** une bannière « Position GPS peu fiable (… ) — la carte a été recentrée sur la dernière position connue. » s'affiche.
 
 #### Parcours P — Modification de l'emplacement d'un objet existant
 
@@ -378,7 +380,7 @@ Vérifie : §6.4ter.
 Vérifie : §6.5ter (mode opératoire « quartier par quartier », §2).
 
 1. Avec plusieurs objets enregistrés (mobilier et commerce), cliquer « Effacer » (barre d'outils PC) ou onglet « Fichier » → « Effacer les données » (mobile).
-   → **Attendu** : une confirmation native s'affiche, rappelant d'avoir exporté au préalable et le caractère irréversible de l'action.
+   → **Attendu** : une confirmation native s'affiche, rappelant d'avoir exporté au préalable et le caractère irréversible de l'action, **et indiquant la date du dernier export** avec le nombre d'objets créés ou modifiés depuis (ou « Aucun export n'a été fait… » si aucun export n'a encore eu lieu).
 2. Répondre **Non/Annuler**.
    → **Attendu** : rien ne change, tous les objets restent visibles sur la carte.
 3. Refaire la même action et répondre **Oui** cette fois.
@@ -475,9 +477,11 @@ Vérifie : §6.1bis (seuil de 5 mètres).
 2. Couper la géolocalisation (mode avion, ou "Unavailable" dans DevTools).
    → **Attendu** : après quelques secondes, la bannière « Position GPS indisponible » apparaît une seule fois (pas de répétition en boucle).
 3. Essayer d'ajouter un mobilier urbain pendant cette coupure.
-   → **Attendu** : comportement du Parcours L (repli sur sélection manuelle sur la carte).
+   → **Attendu** (revu 05/12, relecture V3 F2) : la dernière position GPS est considérée comme **peu fiable** dès qu'une erreur GPS a suivi le dernier relevé (même s'il date de quelques secondes). Une fenêtre « La dernière position GPS est peu fiable : le GPS a signalé une erreur depuis (signal perdu ?)… » propose **OK = utiliser quand même cette position** ou **Annuler = choisir l'emplacement sur la carte**. Annuler → comportement du Parcours L (sélection manuelle sur la carte) ; OK → le formulaire s'ouvre avec la mention « Position GPS : il y a N s, ±X m. ». Sans aucune position reçue depuis le lancement, pas de fenêtre : repli direct sur la sélection manuelle.
 4. Réactiver la géolocalisation.
-   → **Attendu** : le point bleu réapparaît, un nouvel ajout redevient direct (sans repli manuel).
+   → **Attendu** : le point bleu réapparaît, un nouvel ajout redevient direct (sans fenêtre d'avertissement ni repli manuel).
+5. Variante « position ancienne ou imprécise » : laisser la géolocalisation active mais immobile plus d'une minute, ou simuler une précision > 100 m (DevTools → Sensors, ou intérieur de bâtiment), puis ajouter un objet.
+   → **Attendu** : même fenêtre d'avertissement, avec le motif correspondant (« elle date de N min » ou « sa précision est de ±N m »). **À observer à l'usage** : si cet avertissement est trop fréquent sur le terrain, relever les seuils `AGE_MAX_POSITION_MS` / `PRECISION_MAX_POSITION_M` dans `app/js/position.js`.
 
 #### Erreur 10 — Usage hors connexion avant / après installation
 
@@ -504,5 +508,33 @@ Vérifie : §6.1bis (seuil de 5 mètres).
    → **Attendu** : **rien ne se passe** sur la position de A ni de B — ce clic est un clic de carte normal (pan/zoom), pas une sélection d'emplacement en attente. Vérifier en rouvrant A et B que leurs positions n'ont pas changé.
 4. Répéter le même scénario en sortant cette fois via l'onglet « Carte » (mobile) ou le raccourci clavier **M**/**C** (PC) au lieu d'éditer un autre objet.
    → **Attendu** : même résultat — aucune position modifiée par inadvertance, aucun message résiduel.
+
+#### Erreur 12 — Import d'un fichier .gpkg contenant des lignes invalides (relecture V3, 05/12)
+
+*(Un fichier réédité à la main dans QGIS peut contenir des valeurs aberrantes. Préparer dans QGIS une copie d'un export avec : un `nombre` à `abc`, une latitude à 200, un `etat` à « Cassé », un `uid` vide, deux lignes avec le même `uid`.)*
+
+1. Importer ce fichier en mode **Fusionner**.
+   → **Attendu** : l'app ne plante pas ; le message de résumé signale les lignes écartées (champs manquants/invalides, géométrie invalide, uid en double). Les lignes valides sont ajoutées normalement, aucune ligne invalide n'apparaît sur la carte.
+2. Vérifier qu'aucune boîte de dialogue inattendue ni code n'est exécuté à l'ouverture des popups des objets importés (`nombre` affiché 1 si la valeur était invalide).
+3. Avec **au moins 1 objet** enregistré sur l'appareil, refaire l'import en mode **Remplacer** avec un fichier dont **toutes** les lignes sont invalides (ou un fichier sans aucune ligne).
+   → **Attendu** (corrigé le 05/12 suite à un retour de test — la version précédente de cette étape affirmait à tort que les données étaient conservées) : une alerte « Remplacement refusé : le fichier ne contient aucun objet valide. » avec le détail des lignes écartées et le nombre d'objets de l'appareil, « n'ont pas été touchés ». Les objets restent sur la carte et en base ; aucun message « Import terminé ».
+4. Toujours en mode **Remplacer**, avec un fichier **valide** (par exemple 2 objets) et une base locale **non vide** (par exemple 5 objets).
+   → **Attendu** : avant d'agir, une confirmation indique les deux nombres (« Remplacer les 5 objet(s) de cet appareil par les 2 objet(s) du fichier ? … irréversible »). **Annuler** : rien ne change. **OK** : la base ne contient plus que les 2 objets du fichier.
+5. Même import « Remplacer » valide, mais sur un appareil **sans aucun objet** (après « Effacer les données »).
+   → **Attendu** : pas de confirmation (rien à perdre), le contenu du fichier est chargé directement.
+
+#### Erreur 13 — Écran Fichier : information de stockage (mobile, relecture V3, 05/12)
+
+1. Ouvrir l'onglet « Fichier » sur téléphone.
+   → **Attendu** : une ligne d'information indique si le stockage est persistant, l'espace utilisé / quota (« Espace utilisé : X Mo sur Y Mo ») et le dernier export (date + objets créés/modifiés depuis, ou « Aucun export n'a été fait… »).
+2. Faire un export, revenir sur l'écran Fichier.
+   → **Attendu** : la date du dernier export est celle d'à l'instant, « 0 objet créé ou modifié depuis ».
+3. Noter la valeur « Espace utilisé » après une session de terrain avec la carte parcourue en zoom élevé.
+   → **À observer** : si elle devient élevée par rapport au quota, c'est le signe que le plafond du cache de tuiles (§4, 13 573 tuiles) est trop haut — le baisser dans `app/service-worker.js`.
+
+#### Erreur 14 — Icône d'application installée (Android, relecture V3, 05/12)
+
+1. Désinstaller puis réinstaller l'app (ou attendre la mise à jour du service worker v12 et réajouter l'icône à l'écran d'accueil).
+   → **Attendu** : l'icône remplit tout le masque (disque, carré arrondi selon le lanceur) en bleu, sans bordure blanche, avec la punaise entièrement visible au centre. *(Rendu non vérifié côté développement : aucun appareil Android.)*
 
 

@@ -6,6 +6,14 @@ function echapperHtml(texte) {
   return div.innerHTML;
 }
 
+// Quantité affichable (relecture V3, F1) : n'importe quelle valeur qui n'est pas
+// un entier ≥ 1 (texte injecté dans un .gpkg trafiqué, NULL, négatif...) devient 1.
+// Le résultat est toujours un nombre — jamais du texte à insérer dans du HTML.
+function normaliserNombre(valeur) {
+  const nombre = Number(valeur);
+  return Number.isInteger(nombre) && nombre >= 1 ? nombre : 1;
+}
+
 // Échappement pour l'insertion dans un attribut HTML entre guillemets doubles
 // (ex. data-uid="...") — relecture du 06/09. Distinct de echapperHtml : les
 // guillemets doubles n'ont aucune signification particulière dans du texte

@@ -367,3 +367,44 @@ Cf. Specifications.md §6.5ter, pour le mode opératoire "quartier par quartier"
 **Bug de test trouvé et corrigé en cours de route** (pas un bug de l'app) : les deux premiers tests écrits laissaient `confirmReponse` à `false` sans le restaurer à `true` en fin de test, contrairement à la convention déjà suivie partout ailleurs dans la suite. Conséquence concrète observée : deux tests sans rapport, plus loin dans la suite (mémorisation du dernier type créé), échouaient par timeout (`attendreCondition : délai dépassé`) — la sauvegarde silencieusement bloquée par un `confirm()` de doublon répondant `false` à cause de cette pollution d'état. Diagnostiqué en comparant le comportement à l'exécution isolée des mêmes étapes, puis corrigé en restaurant `confirmReponse = true` à la fin des deux tests concernés, conformément à la convention. Signalé aussi car révélateur pour la suite : `confirmReponse` est un état global partagé entre tous les tests de ce fichier, à réinitialiser systématiquement après l'avoir modifié.
 
 **Suite complète : 137/137 tests OK**, rejouée deux fois de suite. Vérification manuelle complémentaire sur l'app réelle (PC et mobile) : bouton "Effacer" visible aux deux formats, clic réel déclenchant bien une confirmation native (pas de suppression silencieuse sans confirmation), écran Fichier mobile affichant les 3 boutons dans l'ordre attendu. Service worker passé en `v11`.
+
+## Relecture V3 — 17 constats (`20261205 ResultatRelectureV3.md`, 2026-12-05)
+
+Rapport de relecture sur le commit `87b5e1c` (F1 à F17). Méthode : **tests écrits d'abord et vérifiés en échec sur l'ancien code**, puis corrections, puis suite complète rejouée. Les ~37 nouveaux tests (137 → 174) sont regroupés dans un bloc « Relecture V3 » en fin de `executerTestsFonctionnels` (`app/tests/test.html`). Les fonctions pures nouvelles sont testées dans la partie asynchrone (pas d'enveloppe try/catch dans la partie logique pure).
+
+| Constat | Correction | Tests (nombre approximatif) |
+|---|---|---|
+| F1 — nombre non échappé / import non fiable | `normaliserNombre()` à l'affichage (badge, popup, champ d'édition) + validation stricte à l'import (`gpkg.js`) | 2 (affichage hostile ; la validation d'import est couverte avec F4) |
+| F2 — position GPS jamais expirée | seuils `AGE_MAX_POSITION_MS` / `PRECISION_MAX_POSITION_M`, erreur GPS ⇒ suspecte, `positionGpsUtilisable()` (confirm), mention dans le formulaire, avertissement au Recentrer | 6 |
+| F3 — bannière masquant l'interface | `z-index` 3000 → 1400 | 3 (iframe 375/768/1024 px) |
+| F4 — écritures non atomiques | `ecrireLotStores`, `viderStores`, `attendreTransaction` (abort explicite : une `DataError` synchrone n'annule pas seule la transaction) | 6 (remplacer / fusionner tout-ou-rien, démarrage invalide, marqueur fantôme) |
+| F5 — deux formulaires ouverts | fermeture croisée mobilier/commerce, `form.reset()` | 3 |
+| F6 — double validation | gardes `enregistrement…EnCours` | 2 |
+| F7 — cache de tuiles sans limite | plafond calculé (13 573 tuiles), purge FIFO, purge à l'activation | 3 |
+| F8 — persistance / dernier export | `navigator.storage.persist()`, ligne d'info Fichier, rappel dans « Effacer » | 4 |
+| F9 — suite de tests lisible comme un succès alors qu'interrompue | `construireResumeFinal` (INTERROMPUE / AUCUN TEST) + `catch` dans `main()` | 1 |
+| F10 — harnais de test dérivé de `index.html` | tests de cohérence (listes types/états identiques à `index.html`, classes du harnais, `map.hasLayer`) | 3 |
+| F11 — compteur invalide | `genererUid` refuse un compteur non entier ≥ 0 | 1 |
+| F12 — localStorage inaccessible | try/catch + bannière | 1 |
+| F13 — classe CSS / commentaire onclick | nettoyage (sans test dédié) | — |
+| F14 — icônes maskable | 2 PNG + manifest + service worker | 1 |
+| F15 — hauteur barre d'onglets, redimensionnement | hauteur mesurée, réinitialisation des styles, recadrage des bulles PC | 3 |
+| F16 / F17 — documentation | Specifications.md §6.5, §7 (aucun code) | — |
+
+**Techniques nouvelles du harnais** :
+- `chargerIndexSansScripts(largeur)` : charge dans une iframe le **vrai** `index.html` et le **vrai** CSS, scripts retirés, `<base href>`, CSS avec `?t=` anti-cache — permet de tester la mise en page réelle (`elementFromPoint`) sans le harnais caché. Le cache HTTP du CSS avait fait échouer le test de F3 après la correction ; c'est ce `?t=` qui l'a résolu.
+- `verifierOuIgnorer` : un test renvoie `{ignorer:'raison'}` quand l'environnement ne permet pas la vérification (affiché IGNORÉ, pas OK).
+- **Contrôles négatifs** : les tests de cohérence (F10) et de mise en page (F3) vérifient d'abord que leur propre détecteur *sait échouer* (une liste volontairement fausse, un élément volontairement recouvert).
+- **Vérifications par mutation** : F2 (seuil d'âge et de précision modifiés dans `position.js` → les tests concernés échouent, fichier restauré et revérifié) et F9 (résumé final d'une exécution interrompue).
+
+**Corrections de tests** (erreurs de ma part, pas de l'app) : une assertion de recentrage utilisait une latitude hors limites (263) ; un comparateur de listes d'états de commerce comparait des listes triées dans des ordres différents ; la restauration du stub de `navigator.storage.persist` supposait une propriété propre.
+
+**Suite complète : 174/174 tests OK**, rejouée deux fois de suite (165 avant les tests F2/F7, 174 après). Vérification en direct sur l'app réelle (mobile 375×812 et 1024×640) : ligne d'info Fichier remplie, panneau de filtres au-dessus de la bannière rouge, 9 cases accessibles (`elementFromPoint`). Service worker passé en `v12`.
+
+### Complément du 05/12 — « Remplacer » ne doit pas vider la base sans avertir (retour de test)
+
+Un testeur a constaté qu'avec 1 objet en base, un import « Remplacer » d'un fichier sans objet valide laissait 0 objet — et que l'étape 3 de l'Erreur 12 de `Tests-Manuels.md` affirmait le contraire (étape que j'avais écrite avec la mention « à confirmer à l'usage » au lieu de l'exécuter). Mes tests F4 couvraient l'atomicité en cas d'*erreur*, pas le cas où la transaction réussit avec zéro objet. Correction : `remplacementAutorise()` (`gpkg.js`) refuse un fichier sans objet valide et demande confirmation (avec les nombres) quand la base locale n'est pas vide ; cf. Specifications.md §6.5.
+
+5 tests ajoutés (bloc F4, via le vrai bouton) : refus d'un fichier à lignes toutes invalides **et** d'un fichier vide (base, marqueurs et absence de faux « Import terminé » vérifiés) ; confirmation refusée = rien ne change, message contenant les deux nombres et « irréversible » ; confirmation acceptée = remplacement ; base vide = pas de confirmation ; « Fusionner » avec fichier vide inchangé. **Écrits d'abord : les 3 tests du nouveau comportement échouaient sur l'ancien code (176/179), les 2 de non-régression passaient.** Suite : **179/179 tests OK**.
+
+**Non vérifié / non fait** : Content-Security-Policy (décision de l'utilisateur, Specifications.md §7) ; mise en CORS des tuiles (écartée, cf. §4) ; harnais reconstruit à partir du corps de `index.html` (F10, seule la détection des écarts a été ajoutée) ; rendu de l'icône maskable sur un vrai Android ; hauteur de la barre d'onglets sur un vrai iPhone.

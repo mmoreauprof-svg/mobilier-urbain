@@ -33,7 +33,12 @@ document.getElementById('map').addEventListener('click', (evenement) => {
 });
 
 function afficherMarqueurCommerce(objet) {
+  // Lève si les coordonnées sont invalides (l'éventuel marqueur précédent reste en
+  // place) ; un second affichage du même uid ne laisse plus de marqueur fantôme
+  // (relecture V3, F4) — cf. mobilier.js.
   const marker = L.marker([objet.lat, objet.lon], { icon: iconeCommerce(objet.etat) }).addTo(map);
+  const precedent = commerceMarkers[objet.uid];
+  if (precedent) map.removeLayer(precedent);
   marker.bindPopup(construirePopupCommerce(objet));
   marker.categorieFiltre = 'Commerce';
   if (!categoriesVisibles.has(marker.categorieFiltre)) map.removeLayer(marker);
@@ -50,12 +55,13 @@ function mettreAJourMarqueurCommerce(objet) {
 }
 
 function ouvrirFormulaireCommerce() {
-  if (getDernierePosition()) {
+  if (positionGpsUtilisable()) {
     ouvrirFormulaireCommerceNouveau(null);
     return;
   }
-  // Pas de position GPS récente (PC sans GPS, signal perdu) : repli sur la
-  // sélection manuelle d'un point sur la carte (§6.4bis des spécifications).
+  // Pas de position GPS récente (PC sans GPS, signal perdu, position refusée par
+  // l'utilisateur car peu fiable — relecture V3, F2) : repli sur la sélection
+  // manuelle d'un point sur la carte (§6.4bis des spécifications).
   demanderPositionSurCarte((latlng) => ouvrirFormulaireCommerceNouveau(latlng));
 }
 
@@ -63,13 +69,16 @@ function ouvrirFormulaireCommerceNouveau(positionManuelle) {
   // Annule une sélection "Modifier l'emplacement" restée en attente sur un
   // AUTRE objet (relecture du 06/09) — cf. commentaire équivalent dans mobilier.js.
   annulerSelectionCarteSiActive();
+  fermerFormulaireMobilierSiOuvert();
   positionManuelleCommerce = positionManuelle;
   uidEnEditionCommerce = null;
   nouvellePositionCommerce = null;
+  // Reset du formulaire : cf. commentaire équivalent dans mobilier.js (relecture V3, F5).
+  document.getElementById('form-commerce').reset();
   document.getElementById('titre-modal-commerce').textContent = 'Nouveau commerce';
   document.getElementById('bouton-enregistrer-commerce').textContent = 'Enregistrer';
   document.getElementById('bouton-modifier-emplacement-commerce').hidden = true;
-  document.getElementById('commerce-position-statut').textContent = '';
+  document.getElementById('commerce-position-statut').textContent = descriptionPositionPourFormulaire(positionManuelle); // cf. mobilier.js (F2)
   const panneau = document.getElementById('modal-commerce');
   panneau.hidden = false;
   positionnerPanneauFormulaire(panneau, positionManuelle || getDernierePosition());
@@ -99,12 +108,18 @@ function fermerFormulaireCommerce() {
   reafficherBarresMobiles();
 }
 
+// Un seul formulaire ouvert à la fois (relecture V3, F5) — cf. mobilier.js.
+function fermerFormulaireCommerceSiOuvert() {
+  if (!document.getElementById('modal-commerce').hidden) fermerFormulaireCommerce();
+}
+
 async function ouvrirEditionCommerce(uid) {
   annulerSelectionCarteSiActive(); // cf. commentaire dans ouvrirFormulaireCommerceNouveau
   const objets = await listerCommerces();
   const objet = objets.find((o) => o.uid === uid);
   if (!objet) return;
 
+  fermerFormulaireMobilierSiOuvert();
   uidEnEditionCommerce = uid;
   nouvellePositionCommerce = null;
   document.getElementById('commerce-nom').value = objet.nom_commerce || '';
@@ -149,7 +164,20 @@ function modifierEmplacementCommerce() {
   );
 }
 
+// Garde anti double soumission (relecture V3, F6) — cf. mobilier.js.
+let enregistrementCommerceEnCours = false;
+
 async function enregistrerCommerceDepuisFormulaire() {
+  if (enregistrementCommerceEnCours) return;
+  enregistrementCommerceEnCours = true;
+  try {
+    await traiterEnregistrementCommerce();
+  } finally {
+    enregistrementCommerceEnCours = false;
+  }
+}
+
+async function traiterEnregistrementCommerce() {
   const nomCommerce = document.getElementById('commerce-nom').value.trim();
   const typeCommerce = document.getElementById('commerce-type').value;
   const etat = document.getElementById('commerce-etat').value;
@@ -228,6 +256,10 @@ async function enregistrerCommerceDepuisFormulaire() {
       demanderReidentificationAppareil();
       return;
     }
+    if (erreur && erreur.message === 'Compteur local invalide') {
+      alert('Compteur de numérotation local illisible — cette saisie n\'a PAS été sauvegardée. Exportez vos données puis contactez le développement avant de continuer (risque de numéros en double).');
+      return;
+    }
     alert('Échec de l\'enregistrement — cette saisie n\'a PAS été sauvegardée. Réessayez.');
   }
 }
@@ -256,7 +288,19 @@ async function supprimerCommerce(uid) {
 async function chargerCommercesExistants() {
   try {
     const objets = await listerCommerces();
-    objets.forEach(afficherMarqueurCommerce);
+    // Un commerce invalide ne doit pas empêcher l'affichage des suivants (relecture V3, F4).
+    let nonAffiches = 0;
+    for (const objet of objets) {
+      try {
+        afficherMarqueurCommerce(objet);
+      } catch (erreurObjet) {
+        nonAffiches++;
+        console.error('Commerce non affichable :', objet && objet.uid, erreurObjet);
+      }
+    }
+    if (nonAffiches) {
+      afficherBanniereErreur(`${nonAffiches} commerce(s) enregistré(s) sur cet appareil n'ont pas pu être affichés (données invalides, probablement issues d'un import) — les autres sont affichés normalement.`);
+    }
   } catch (erreur) {
     console.error('Échec du chargement des commerces existants :', erreur);
     afficherBanniereErreur('Impossible de charger les commerces déjà enregistrés sur cet appareil — ne continuez pas la saisie sans vérifier ce problème.');

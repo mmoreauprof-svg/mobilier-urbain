@@ -24,7 +24,14 @@ html, body {
   top: 78px;
   left: 0;
   right: 0;
-  z-index: 3000;
+  /* z-index SOUS tous les contrôles et panneaux (boutons flottants 1500, panneau
+     de filtres 1600, formulaires 1800, barre d'onglets 1900) — relecture V3, F3 :
+     à 3000, cette bannière pleine largeur (état par défaut sur un PC sans GPS)
+     recouvrait des cases du panneau de filtres, le bouton Recentrer et la liste
+     « Type » du formulaire mobile, les rendant inaccessibles au clic. Un panneau
+     ouvert passe désormais PAR-DESSUS la bannière (qui reste lisible ailleurs et
+     persiste jusqu'à fermeture) ; elle ne peut plus bloquer aucun contrôle. */
+  z-index: 1400;
   background: #d33;
   color: white;
   padding: 10px 12px;
@@ -195,6 +202,14 @@ html, body {
   color: white;
   border: none;
   border-radius: 4px;
+}
+
+/* Ligne d'information de l'écran Fichier mobile (stockage, dernier export) — relecture V3, F8 */
+.info-fichier {
+  font-size: 12px;
+  color: #555;
+  line-height: 1.4;
+  margin: 0 0 12px;
 }
 
 /* Bouton "Modifier l'emplacement" (§6.4ter, formulaire d'édition) : visible

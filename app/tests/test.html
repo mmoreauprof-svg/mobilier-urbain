@@ -36,7 +36,7 @@
     <button id="bouton-filtres-mobile" class="bouton-filtres-icone"></button>
     <button id="bouton-recentrer"></button>
     <button id="bouton-recentrer-mobile"></button>
-    <div id="panneau-filtres" hidden>
+    <div id="panneau-filtres" class="panneau-filtres" hidden>
       <label><input type="checkbox" class="case-filtre" data-categorie="Banc" checked></label>
       <label><input type="checkbox" class="case-filtre" data-categorie="Corbeille" checked></label>
       <label><input type="checkbox" class="case-filtre" data-categorie="Distributeur de sacs" checked></label>
@@ -65,6 +65,7 @@
     </div>
 
     <div id="ecran-fichier" hidden>
+      <p id="info-stockage"></p>
       <button type="button" id="bouton-exporter-mobile"></button>
       <button type="button" id="bouton-importer-mobile"></button>
       <button type="button" id="bouton-effacer-mobile"></button>
@@ -144,6 +145,7 @@
     const DB_NOM_OVERRIDE = 'MobilierUrbainDB_TEST';
     const CLE_CODE_APPAREIL_OVERRIDE = 'mobilierUrbain_codeAppareil_TEST';
     const CLE_COMPTEUR_LOCAL_OVERRIDE = 'mobilierUrbain_compteurLocal_TEST';
+    const CLE_DERNIER_EXPORT_OVERRIDE = 'mobilierUrbain_dernierExport_TEST';
   </script>
 
   <script src="../lib/leaflet/leaflet.js"></script>
@@ -175,11 +177,14 @@
       });
     }
 
+    // Ordre identique à celui des <script> de index.html et de FICHIERS_APP
+    // (service-worker.js) — vérifié par un test de cohérence en fin de suite.
+    const FICHIERS_JS_HARNAIS = ['util.js', 'map.js', 'position.js', 'device.js', 'geo.js', 'icones.js', 'storage.js', 'filtres.js', 'interface.js', 'mobilier.js', 'commerce.js', 'gpkg.js', 'pwa.js'];
+
     async function chargerFichiersApp() {
       const antiCache = '?t=' + Date.now();
       await chargerFeuilleDeStyle('../css/style.css' + antiCache);
-      const fichiers = ['util.js', 'map.js', 'position.js', 'device.js', 'geo.js', 'icones.js', 'storage.js', 'filtres.js', 'interface.js', 'mobilier.js', 'commerce.js', 'gpkg.js', 'pwa.js'];
-      for (const fichier of fichiers) {
+      for (const fichier of FICHIERS_JS_HARNAIS) {
         await chargerScript('../js/' + fichier + antiCache);
       }
       // Chargé comme script normal (pas comme un vrai service worker) uniquement pour
@@ -279,8 +284,9 @@
 
     // Ouvre le popup Leaflet du marqueur et renvoie son bouton "Modifier"
     // (le premier des deux, depuis la séparation Modifier/Supprimer du
-    // 23/08) — exerce le vrai attribut onclick généré par
-    // construirePopupMobilier/Commerce, pas un raccourci vers la fonction.
+    // 23/08) — exerce le vrai bouton généré par construirePopupMobilier/Commerce
+    // (data-action + écouteur de clic délégué sur #map depuis le 06/09), pas un
+    // raccourci vers la fonction.
     function boutonPopup(marker) {
       marker.openPopup();
       return marker.getPopup().getElement().querySelectorAll('button')[0];
@@ -291,6 +297,89 @@
     function boutonPopupSupprimer(marker) {
       marker.openPopup();
       return marker.getPopup().getElement().querySelectorAll('button')[1];
+    }
+
+    // --- Outils de la relecture V3 du 05/12/2026 ---
+
+    // Charge la VRAIE page index.html (donc son vrai balisage et sa vraie feuille
+    // de style) dans une iframe d'une largeur choisie, SANS exécuter ses scripts :
+    // aucun effet de bord sur les données ou le service worker, mais une mise en
+    // page réelle à mesurer (le harnais de ce fichier, lui, est une copie
+    // simplifiée qui ne permet pas de tester les recouvrements).
+    async function chargerIndexSansScripts(largeur, hauteur = 800) {
+      const base = new URL('../', location.href).href;
+      const reponse = await fetch(base + 'index.html', { cache: 'no-store' });
+      // Anti-cache sur la feuille de style (comme pour les scripts du harnais) : sinon
+      // le navigateur peut servir une ancienne version et valider un CSS obsolète.
+      const html = (await reponse.text())
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace('href="css/style.css"', `href="css/style.css?t=${Date.now()}"`)
+        .replace('<head>', `<head><base href="${base}">`);
+      const iframe = document.createElement('iframe');
+      iframe.style.cssText = `position:fixed; left:-20000px; top:0; width:${largeur}px; height:${hauteur}px; border:0;`;
+      await new Promise((resolve, reject) => {
+        iframe.onload = resolve;
+        iframe.onerror = () => reject(new Error('Échec de chargement de index.html dans l\'iframe'));
+        iframe.srcdoc = html;
+        document.body.appendChild(iframe);
+      });
+      return { iframe, doc: iframe.contentDocument };
+    }
+
+    // Vrai si le centre de l'élément est bien celui qui reçoit un clic (rien ne le recouvre).
+    function atteignable(doc, element) {
+      const rect = element.getBoundingClientRect();
+      const dessus = doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      if (!dessus) return false;
+      return dessus === element || element.contains(dessus)
+        || (!!dessus.closest('label') && dessus.closest('label') === element.closest('label'));
+    }
+
+    function listesIdentiques(a, b) {
+      return JSON.stringify(a) === JSON.stringify(b);
+    }
+
+    function chargerImage(url) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('Image introuvable : ' + url));
+        img.src = url;
+      });
+    }
+
+    // Construit un GeoPackage de test avec les lignes données (couches banc et commerce
+    // seulement — lireGpkg ignore les couches absentes).
+    async function gpkgDeTest(lignes) {
+      const gp = await window.GeoPackage.GeoPackageAPI.create();
+      creerCouche(gp, 'banc', CHAMPS_MOBILIER_TYPES, 'Bancs');
+      creerCouche(gp, 'commerce', CHAMPS_COMMERCE_TYPES, 'Commerces');
+      for (const l of lignes) insererLigne(gp, l.table, l.valeurs, l.lon, l.lat);
+      return gp;
+    }
+
+    // Comme verifierAsync, mais la fonction peut décider d'ignorer le test (SKIP visible)
+    // en retournant { ignorer: 'raison' } — jamais un OK silencieux quand le test n'est
+    // pas exécutable dans l'environnement courant.
+    async function verifierOuIgnorer(nom, fonctionAsync) {
+      try {
+        const resultat = await fonctionAsync();
+        if (resultat && resultat.ignorer) ignorer(nom, resultat.ignorer);
+        else verifier(nom, resultat);
+      } catch (e) {
+        verifier(nom, false);
+        resultats.push(`       -> exception inattendue : ${e.message}`);
+      }
+    }
+
+    // Résumé final de la suite (relecture V3, F9) : une exécution interrompue ou vide
+    // ne doit jamais se lire comme un succès.
+    function construireResumeFinal({ ok, total, ignores, interruption }) {
+      let resume = `${ok}/${total} tests OK`;
+      if (ignores) resume += ` (+ ${ignores} ignoré(s), cf. SKIP ci-dessus)`;
+      if (interruption) return `EXÉCUTION INTERROMPUE (${interruption}) — ${resume}`;
+      if (total === 0) return `AUCUN TEST EXÉCUTÉ — ${resume}`;
+      return resume;
     }
 
     function executerTestsPurLogique() {
@@ -1981,6 +2070,9 @@
         await enregistrerCommerce(commerce);
         afficherMarqueurMobilier(mobilier);
         afficherMarqueurCommerce(commerce);
+        const marqueurMobilier = mobilierMarkers['TST-EFF-2'];
+        const marqueurCommerce = commerceMarkers['TST-EFF-3'];
+        const affichesAvant = map.hasLayer(marqueurMobilier) && map.hasLayer(marqueurCommerce);
 
         const codeAvant = localStorage.getItem(CLE_CODE_APPAREIL);
         const compteurAvant = localStorage.getItem(CLE_COMPTEUR_LOCAL);
@@ -1992,7 +2084,8 @@
         const commerces = await listerCommerces();
         return !mobiliers.some((o) => o.uid === 'TST-EFF-2')
           && !commerces.some((o) => o.uid === 'TST-EFF-3')
-          && !mobilierMarkers['TST-EFF-2'] && !commerceMarkers['TST-EFF-3'] // viderMarqueurs() a bien retiré la couche ET l'entrée de suivi
+          && !mobilierMarkers['TST-EFF-2'] && !commerceMarkers['TST-EFF-3'] // entrée de suivi retirée
+          && affichesAvant && !map.hasLayer(marqueurMobilier) && !map.hasLayer(marqueurCommerce) // et couche réellement retirée de la carte (F10)
           && localStorage.getItem(CLE_CODE_APPAREIL) === codeAvant
           && localStorage.getItem(CLE_COMPTEUR_LOCAL) === compteurAvant;
       });
@@ -2369,13 +2462,757 @@
           && manifeste.icons.some((i) => i.sizes === '192x192')
           && manifeste.icons.some((i) => i.sizes === '512x512');
       });
+
+      // =====================================================================
+      // Relecture V3 du 05/12/2026 (« 20261205 ResultatRelectureV3.md »).
+      // Chaque test de ce bloc a été écrit AVANT la correction correspondante et
+      // échouait sur le code d'alors (V3 §14 : « un contrôle doit savoir échouer »).
+      // Bloc volontairement placé en fin de suite : plusieurs tests vident les bases
+      // locales et les marqueurs.
+      // =====================================================================
+      const donneesMobilier = (extra) => ({ uid: 'V3-X', type_objet: 'Banc', etat: 'Bon', nombre: 1, commentaire: '', last_update: '2026-08-23T00:00:00.000Z', ...extra });
+      const donneesCommerce = (extra) => ({ uid: 'V3-C', nom_commerce: '', type_commerce: 'Boulangerie', etat: 'Occupé', date_fermeture: '', commentaire: '', last_update: '2026-08-23T00:00:00.000Z', ...extra });
+      const mobilierValide = (uid, lat = 48.8) => ({ ...donneesMobilier({ uid }), lat, lon: 2.1 });
+      const commerceValide = (uid, lat = 48.8) => ({ ...donneesCommerce({ uid }), lat, lon: 2.1 });
+
+      // --- F1 : « nombre » non échappé ni validé (exécution de code via un .gpkg importé) ---
+      await verifierAsync('sécurité : un "nombre" non numérique ne produit aucun élément ni gestionnaire exécutable (badge de l\'icône et popup) (F1)', async () => {
+        const mal = '<img src=x onerror="window.__pwnF1=1">';
+        const zoneBadge = document.createElement('div');
+        zoneBadge.innerHTML = iconeMobilier('Banc', mal).options.html || '';
+        const zonePopup = document.createElement('div');
+        zonePopup.innerHTML = construirePopupMobilier({ uid: 'F1-1', type_objet: 'Banc', etat: 'Bon', nombre: mal, commentaire: '' });
+        await attendre(100); // les événements d'erreur d'image sont asynchrones
+        const aucunGestionnaire = zoneBadge.querySelectorAll('[onerror]').length === 0
+          && zonePopup.querySelectorAll('[onerror], img').length === 0;
+        const nonExecute = window.__pwnF1 === undefined;
+        const nombreLegitimeIntact = (iconeMobilier('Banc', 3).options.html || '').includes('>3<')
+          && construirePopupMobilier({ uid: 'F1-2', type_objet: 'Banc', etat: 'Bon', nombre: 3, commentaire: '' }).includes('Nombre : 3');
+        return aucunGestionnaire && nonExecute && nombreLegitimeIntact;
+      });
+
+      await verifierAsync('import : une ligne dont "nombre" n\'est pas un entier ≥ 1 est écartée et comptée comme corrompue (F1)', async () => {
+        const gp = await gpkgDeTest([
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'F1-OK' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'F1-KO', nombre: 'abc' }), lon: 2.1, lat: 48.8 }
+        ]);
+        const releve = lireGpkg(gp);
+        gp.close();
+        return releve.mobiliers.length === 1 && releve.mobiliers[0].uid === 'F1-OK'
+          && releve.compteurs.champsManquants === 1;
+      });
+
+      // --- F4 (+ F16 pour les dates) : validation complète AVANT toute écriture ---
+      await verifierAsync('import : mobilier — NULL, valeurs invalides, dates illisibles et coordonnées hors limites écartés ; uid en double compté (F4, F16)', async () => {
+        const gp = await gpkgDeTest([
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-1' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-2', commentaire: null }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: null }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: '' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-3', nombre: 0 }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-4', etat: 'X' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-5', last_update: 'hier' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-6' }), lon: 2.1, lat: 95 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-7' }), lon: 2.1, lat: NaN },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'V3-1', commentaire: 'doublon' }), lon: 2.2, lat: 48.9 }
+        ]);
+        const releve = lireGpkg(gp);
+        gp.close();
+        const gardes = releve.mobiliers.map((o) => o.uid).sort();
+        const v31 = releve.mobiliers.find((o) => o.uid === 'V3-1');
+        const v32 = releve.mobiliers.find((o) => o.uid === 'V3-2');
+        return JSON.stringify(gardes) === JSON.stringify(['V3-1', 'V3-2'])
+          && v31.commentaire === '' // le premier exemplaire est conservé, pas le doublon
+          && v32.commentaire === '' // NULL toléré sur un champ facultatif, normalisé en ''
+          && releve.compteurs.champsManquants === 5
+          && releve.compteurs.geometrieInvalide === 2
+          && releve.compteurs.uidEnDouble === 1;
+      });
+
+      await verifierAsync('import : commerces — type, état, date de fermeture et uid invalides écartés ; NULL toléré sur les champs facultatifs (F4)', async () => {
+        const gp = await gpkgDeTest([
+          { table: 'commerce', valeurs: donneesCommerce({ uid: 'V3-C1' }), lon: 2.1, lat: 48.8 },
+          { table: 'commerce', valeurs: donneesCommerce({ uid: 'V3-C2', date_fermeture: '2026-01' }), lon: 2.1, lat: 48.8 },
+          { table: 'commerce', valeurs: donneesCommerce({ uid: 'V3-C3', date_fermeture: null, nom_commerce: null, commentaire: null }), lon: 2.1, lat: 48.8 },
+          { table: 'commerce', valeurs: donneesCommerce({ uid: 'V3-C4', type_commerce: 'Zoo' }), lon: 2.1, lat: 48.8 },
+          { table: 'commerce', valeurs: donneesCommerce({ uid: 'V3-C5', etat: 'Ouvert' }), lon: 2.1, lat: 48.8 },
+          { table: 'commerce', valeurs: donneesCommerce({ uid: 'V3-C6', date_fermeture: '2026/01' }), lon: 2.1, lat: 48.8 },
+          { table: 'commerce', valeurs: donneesCommerce({ uid: null }), lon: 2.1, lat: 48.8 }
+        ]);
+        const releve = lireGpkg(gp);
+        gp.close();
+        const c3 = releve.commerces.find((o) => o.uid === 'V3-C3');
+        return releve.commerces.length === 3 && !!c3
+          && c3.date_fermeture === '' && c3.nom_commerce === '' && c3.commentaire === ''
+          && releve.compteurs.champsManquants === 4;
+      });
+
+      await verifierAsync('gpkg : "remplacer" est atomique — un objet invalide en cours d\'écriture laisse la base locale ET les marqueurs inchangés (F4)', async () => {
+        await viderStore('mobilier_urbain');
+        await viderStore('commerce');
+        viderMarqueurs();
+        const ancien = mobilierValide('AT-OLD', 48.84);
+        await enregistrerMobilierUrbain(ancien);
+        afficherMarqueurMobilier(ancien);
+
+        let rejete = false;
+        try {
+          await appliquerImport([mobilierValide('AT-NEW', 48.85), { ...mobilierValide('AT-BAD', 48.86), uid: null }], [], 'remplacer');
+        } catch (e) {
+          rejete = true;
+        }
+        const apres = await listerMobilierUrbain();
+        const resultat = rejete && apres.length === 1 && apres[0].uid === 'AT-OLD'
+          && !!mobilierMarkers['AT-OLD'] && !mobilierMarkers['AT-NEW'];
+        await viderStore('mobilier_urbain');
+        viderMarqueurs();
+        return resultat;
+      });
+
+      await verifierAsync('gpkg : "fusionner" est atomique — un objet invalide dans le lot n\'écrit aucun des autres (F4)', async () => {
+        await viderStore('mobilier_urbain');
+        viderMarqueurs();
+        let rejete = false;
+        try {
+          await appliquerImport([mobilierValide('AT2-NEW', 48.85), { ...mobilierValide('AT2-BAD', 48.86), uid: null }], [], 'fusionner');
+        } catch (e) {
+          rejete = true;
+        }
+        const apres = await listerMobilierUrbain();
+        const resultat = rejete && apres.length === 0 && !mobilierMarkers['AT2-NEW'];
+        await viderStore('mobilier_urbain');
+        viderMarqueurs();
+        return resultat;
+      });
+
+      // --- Retour de test du 05/12 : « Remplacer » ne doit jamais vider la base sans avertir ---
+      // Cas rapporté : 1 objet en base + fichier sans aucun objet valide + « Remplacer » = base à 0.
+      // On passe par le vrai bouton (le garde-fou est dans son gestionnaire, pas dans appliquerImport).
+      const preparerRemplacement = async (lignesFichier, nbLocaux) => {
+        await viderStore('mobilier_urbain');
+        await viderStore('commerce');
+        viderMarqueurs();
+        for (let i = 1; i <= nbLocaux; i++) {
+          const local = mobilierValide(`RP-LOC-${i}`, 48.80 + i / 1000);
+          await enregistrerMobilierUrbain(local);
+          afficherMarqueurMobilier(local);
+        }
+        const gp = await gpkgDeTest(lignesFichier);
+        gpkgEnAttenteImport = lireGpkg(gp);
+        gp.close();
+        alertesCapturees.length = 0;
+        confirmMessages.length = 0;
+      };
+      const nettoyerRemplacement = async () => {
+        confirmReponse = true;
+        await viderStore('mobilier_urbain');
+        await viderStore('commerce');
+        viderMarqueurs();
+      };
+      const clicRemplacer = async () => {
+        document.getElementById('bouton-import-remplacer').click();
+        await attendre(150);
+      };
+
+      await verifierAsync('import "remplacer" : un fichier sans aucun objet valide est REFUSÉ, la base et les marqueurs restent intacts', async () => {
+        // (a) fichier dont toutes les lignes sont invalides
+        await preparerRemplacement([
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-BAD-1', nombre: 'abc' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-BAD-2', etat: 'Cassé' }), lon: 2.1, lat: 48.8 }
+        ], 1);
+        await clicRemplacer();
+        const apresInvalides = await listerMobilierUrbain();
+        const refusInvalides = apresInvalides.length === 1 && apresInvalides[0].uid === 'RP-LOC-1'
+          && !!mobilierMarkers['RP-LOC-1']
+          && derniereAlerte().includes('aucun objet valide')
+          && derniereAlerte().includes('2 ignoré') // le détail des lignes écartées est donné
+          && !derniereAlerte().includes('Import terminé'); // pas de faux message de succès
+        // (b) fichier réellement vide
+        await preparerRemplacement([], 1);
+        await clicRemplacer();
+        const apresVide = await listerMobilierUrbain();
+        const refusVide = apresVide.length === 1 && !!mobilierMarkers['RP-LOC-1'] && derniereAlerte().includes('aucun objet valide');
+        await nettoyerRemplacement();
+        return refusInvalides && refusVide;
+      });
+
+      await verifierAsync('import "remplacer" : base locale non vide → confirmation avec les nombres ; refus = rien ne change', async () => {
+        await preparerRemplacement([
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-NEW-1' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-NEW-2' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-NEW-3' }), lon: 2.1, lat: 48.8 }
+        ], 2);
+        confirmReponse = false;
+        await clicRemplacer();
+        const apres = await listerMobilierUrbain();
+        const message = confirmMessages[0] || '';
+        const resultat = confirmMessages.length === 1
+          && message.includes('2 objet') && message.includes('3 objet') // nombres locaux puis du fichier
+          && message.toLowerCase().includes('irréversible')
+          && apres.length === 2 && !!mobilierMarkers['RP-LOC-1'] && !mobilierMarkers['RP-NEW-1']
+          && alertesCapturees.length === 0; // annulé : pas de message de succès
+        await nettoyerRemplacement();
+        return resultat;
+      });
+
+      await verifierAsync('import "remplacer" : confirmation acceptée → le contenu du fichier remplace la base', async () => {
+        await preparerRemplacement([
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-NEW-1' }), lon: 2.1, lat: 48.8 },
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-NEW-2' }), lon: 2.1, lat: 48.8 }
+        ], 2);
+        confirmReponse = true;
+        await clicRemplacer();
+        const apres = (await listerMobilierUrbain()).map((o) => o.uid).sort();
+        const resultat = confirmMessages.length === 1
+          && JSON.stringify(apres) === JSON.stringify(['RP-NEW-1', 'RP-NEW-2'])
+          && !mobilierMarkers['RP-LOC-1'] && !!mobilierMarkers['RP-NEW-1']
+          && derniereAlerte().includes('Import terminé');
+        await nettoyerRemplacement();
+        return resultat;
+      });
+
+      await verifierAsync('import "remplacer" : base locale vide → aucune confirmation superflue, le remplacement a lieu', async () => {
+        await preparerRemplacement([
+          { table: 'banc', valeurs: donneesMobilier({ uid: 'RP-NEW-1' }), lon: 2.1, lat: 48.8 }
+        ], 0);
+        await clicRemplacer();
+        const apres = await listerMobilierUrbain();
+        const resultat = confirmMessages.length === 0 && apres.length === 1 && apres[0].uid === 'RP-NEW-1';
+        await nettoyerRemplacement();
+        return resultat;
+      });
+
+      await verifierAsync('import "fusionner" : un fichier sans objet valide reste sans effet et sans confirmation (inchangé)', async () => {
+        await preparerRemplacement([], 1);
+        document.getElementById('bouton-import-fusionner').click();
+        await attendre(150);
+        const apres = await listerMobilierUrbain();
+        const resultat = confirmMessages.length === 0 && apres.length === 1 && !!mobilierMarkers['RP-LOC-1']
+          && derniereAlerte().includes('Import terminé');
+        await nettoyerRemplacement();
+        return resultat;
+      });
+
+      await verifierAsync('démarrage : un objet invalide déjà en base n\'empêche pas l\'affichage des objets suivants (F4)', async () => {
+        await viderStore('mobilier_urbain');
+        viderMarqueurs();
+        await enregistrerMobilierUrbain(mobilierValide('CH-1', 48.81));
+        await enregistrerMobilierUrbain(mobilierValide('CH-2', NaN)); // coordonnées invalides, déjà persistées
+        await enregistrerMobilierUrbain(mobilierValide('CH-3', 48.82));
+        masquerBanniere();
+        await chargerMobilierExistant();
+        const resultat = !!mobilierMarkers['CH-1'] && !!mobilierMarkers['CH-3'] && banniereVisibleAvec('pas pu être affichés');
+        masquerBanniere();
+        await viderStore('mobilier_urbain');
+        viderMarqueurs();
+        return resultat;
+      });
+
+      await verifierAsync('marqueurs : afficher deux fois le même uid ne laisse qu\'un seul marqueur sur la carte, pas de marqueur fantôme (F4)', async () => {
+        const objet = mobilierValide('DUP-M', 48.83);
+        afficherMarqueurMobilier(objet);
+        const premier = mobilierMarkers['DUP-M'];
+        afficherMarqueurMobilier(objet);
+        const second = mobilierMarkers['DUP-M'];
+        const resultat = premier !== second && !map.hasLayer(premier) && map.hasLayer(second);
+        map.removeLayer(second);
+        delete mobilierMarkers['DUP-M'];
+        return resultat;
+      });
+
+      // --- F5 : champs résiduels dans « Nouveau » ; deux formulaires ouverts en même temps ---
+      await verifierAsync('mobilier : "Nouveau" rouvert après un "Modifier l\'emplacement" abandonné repart d\'un formulaire vierge (F5)', async () => {
+        const largeurOriginale = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        Object.defineProperty(window, 'innerWidth', { value: 400, configurable: true }); // mobile : pas de pré-remplissage du dernier type
+        onPositionRecue({ coords: { latitude: 253, longitude: 253 } });
+        const a = { uid: 'F5-A', type_objet: 'Corbeille', etat: 'Mauvais', nombre: 7, commentaire: 'commentaire de A', last_update: new Date().toISOString(), lat: 253, lon: 253 };
+        await enregistrerMobilierUrbain(a);
+        afficherMarqueurMobilier(a);
+        await ouvrirEditionMobilier('F5-A');
+        document.getElementById('bouton-modifier-emplacement-mobilier').click();
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const vierge = document.getElementById('mobilier-type').value === 'Banc'
+          && document.getElementById('mobilier-etat').value === 'Bon'
+          && document.getElementById('mobilier-nombre').value === '1'
+          && document.getElementById('mobilier-commentaire').value === ''
+          && document.getElementById('titre-modal-mobilier').textContent === 'Nouveau mobilier urbain'
+          && uidEnEditionMobilier === null;
+        fermerFormulaireMobilier();
+        Object.defineProperty(window, 'innerWidth', largeurOriginale);
+        return vierge;
+      });
+
+      await verifierAsync('commerce : "Nouveau" rouvert après un "Modifier l\'emplacement" abandonné repart d\'un formulaire vierge (F5)', async () => {
+        const largeurOriginale = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        Object.defineProperty(window, 'innerWidth', { value: 400, configurable: true });
+        onPositionRecue({ coords: { latitude: 254, longitude: 254 } });
+        const c = { uid: 'F5-C', nom_commerce: 'Chez A', type_commerce: 'Banque', etat: 'Occupé', date_fermeture: '2025-03', commentaire: 'commentaire de C', last_update: new Date().toISOString(), lat: 254, lon: 254 };
+        await enregistrerCommerce(c);
+        afficherMarqueurCommerce(c);
+        await ouvrirEditionCommerce('F5-C');
+        document.getElementById('bouton-modifier-emplacement-commerce').click();
+        document.getElementById('bouton-ajouter-commerce').click();
+        const vierge = document.getElementById('commerce-nom').value === ''
+          && document.getElementById('commerce-type').value === 'Supérette'
+          && document.getElementById('commerce-etat').value === 'Vacant'
+          && document.getElementById('commerce-date-fermeture').value === ''
+          && document.getElementById('commerce-commentaire').value === ''
+          && document.getElementById('titre-modal-commerce').textContent === 'Nouveau commerce'
+          && uidEnEditionCommerce === null;
+        fermerFormulaireCommerce();
+        Object.defineProperty(window, 'innerWidth', largeurOriginale);
+        return vierge;
+      });
+
+      await verifierAsync('formulaires : ouvrir le formulaire commerce referme le formulaire mobilier resté ouvert, et inversement (F5)', async () => {
+        onPositionRecue({ coords: { latitude: 255, longitude: 255 } });
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const mobilierOuvert = document.getElementById('modal-mobilier-urbain').hidden === false;
+        document.getElementById('bouton-ajouter-commerce').click();
+        const commerceSeul = document.getElementById('modal-mobilier-urbain').hidden === true
+          && document.getElementById('modal-commerce').hidden === false;
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const mobilierSeul = document.getElementById('modal-commerce').hidden === true
+          && document.getElementById('modal-mobilier-urbain').hidden === false;
+        fermerFormulaireMobilier();
+        fermerFormulaireCommerce();
+        return mobilierOuvert && commerceSeul && mobilierSeul;
+      });
+
+      // --- F6 : double soumission ---
+      await verifierAsync('mobilier : deux soumissions simultanées du formulaire ne créent qu\'un seul objet (F6)', async () => {
+        onPositionRecue({ coords: { latitude: 256, longitude: 256 } });
+        document.getElementById('bouton-ajouter-mobilier').click();
+        remplirFormulaireMobilier({ type: 'Banc' });
+        await Promise.all([enregistrerMobilierDepuisFormulaire(), enregistrerMobilierDepuisFormulaire()]);
+        const objets = (await listerMobilierUrbain()).filter((o) => o.lat === 256 && o.lon === 256);
+        fermerFormulaireMobilier();
+        return objets.length === 1;
+      });
+
+      await verifierAsync('commerce : deux soumissions simultanées du formulaire ne créent qu\'un seul objet (F6)', async () => {
+        onPositionRecue({ coords: { latitude: 257, longitude: 257 } });
+        document.getElementById('bouton-ajouter-commerce').click();
+        remplirFormulaireCommerce({ type: 'Coiffeur', etat: 'Occupé' });
+        await Promise.all([enregistrerCommerceDepuisFormulaire(), enregistrerCommerceDepuisFormulaire()]);
+        const objets = (await listerCommerces()).filter((o) => o.lat === 257 && o.lon === 257);
+        fermerFormulaireCommerce();
+        return objets.length === 1;
+      });
+
+      // --- F11 : transactions IndexedDB avortées ---
+      await verifierAsync('storage : une transaction avortée sans événement "error" rejette la promesse au lieu de rester en attente indéfiniment (F11)', async () => {
+        const fausseTransaction = {};
+        const promesse = attendreTransaction(fausseTransaction);
+        fausseTransaction.onabort(); // échec de commit / quota : "abort" sans "error" préalable
+        try {
+          await Promise.race([promesse, attendre(300).then(() => { throw new Error('toujours en attente'); })]);
+          return false;
+        } catch (e) {
+          return e.message !== 'toujours en attente';
+        }
+      });
+
+      // --- F12 : compteur_local corrompu ---
+      await verifierAsync('device : un compteur_local corrompu lève une erreur explicite au lieu de produire des uid "XX-NaN" identiques (F12)', async () => {
+        setCodeAppareil('TST');
+        const avant = localStorage.getItem(CLE_COMPTEUR_LOCAL);
+        localStorage.setItem(CLE_COMPTEUR_LOCAL, 'abc');
+        let erreur = null;
+        let uid = null;
+        try {
+          uid = await genererUid();
+        } catch (e) {
+          erreur = e;
+        }
+        const apres = localStorage.getItem(CLE_COMPTEUR_LOCAL);
+        if (avant === null) localStorage.removeItem(CLE_COMPTEUR_LOCAL);
+        else localStorage.setItem(CLE_COMPTEUR_LOCAL, avant);
+        return !!erreur && erreur.message === 'Compteur local invalide' && uid === null && apres === 'abc';
+      });
+
+      // --- F2 : la position GPS expire (avertir puis laisser choisir, choix de l'utilisateur) ---
+      const positionAvecAge = (lat, lon, ageMs, precision) => ({ coords: { latitude: lat, longitude: lon, accuracy: precision }, timestamp: Date.now() - ageMs });
+      const largeurMobile = () => {
+        const originale = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        Object.defineProperty(window, 'innerWidth', { value: 400, configurable: true });
+        return () => Object.defineProperty(window, 'innerWidth', originale);
+      };
+
+      await verifierAsync('GPS : une position fraîche et précise ouvre le formulaire directement, sans confirmation (F2)', async () => {
+        const restaurer = largeurMobile();
+        onPositionRecue(positionAvecAge(258, 258, 2000, 12));
+        confirmMessages.length = 0;
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const resultat = document.getElementById('modal-mobilier-urbain').hidden === false && confirmMessages.length === 0;
+        fermerFormulaireMobilier();
+        restaurer();
+        return resultat;
+      });
+
+      await verifierAsync('GPS : une position ancienne demande confirmation — refus = sélection sur la carte, acceptation = formulaire (F2)', async () => {
+        const restaurer = largeurMobile();
+        onPositionRecue(positionAvecAge(259, 259, 5 * 60 * 1000, 10));
+        confirmMessages.length = 0;
+        confirmReponse = false;
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const refus = document.getElementById('modal-mobilier-urbain').hidden === true
+          && document.getElementById('banniere-selection').hidden === false
+          && /date de/.test(confirmMessages[0] || '');
+        document.getElementById('banniere-selection').click(); // annule la sélection
+
+        confirmReponse = true;
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const acceptation = document.getElementById('modal-mobilier-urbain').hidden === false;
+        fermerFormulaireMobilier();
+        restaurer();
+        return refus && acceptation;
+      });
+
+      await verifierAsync('GPS : une position imprécise (> 100 m) demande confirmation et la précision est indiquée (F2)', async () => {
+        const restaurer = largeurMobile();
+        onPositionRecue(positionAvecAge(260, 260, 1000, 450));
+        confirmMessages.length = 0;
+        confirmReponse = false;
+        document.getElementById('bouton-ajouter-commerce').click();
+        const demande = /450/.test(confirmMessages[0] || '') && document.getElementById('modal-commerce').hidden === true;
+        document.getElementById('banniere-selection').click();
+        confirmReponse = true;
+        restaurer();
+        return demande;
+      });
+
+      await verifierAsync('GPS : après une erreur GPS la position n\'est plus considérée sûre, jusqu\'à la réception d\'un nouveau fix (F2)', async () => {
+        const restaurer = largeurMobile();
+        onPositionRecue(positionAvecAge(261, 261, 1000, 10));
+        onPositionErreur({ code: 2, message: 'signal perdu (test)' });
+        confirmMessages.length = 0;
+        confirmReponse = true;
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const apresErreur = confirmMessages.length === 1 && /erreur/.test(confirmMessages[0]);
+        fermerFormulaireMobilier();
+
+        onPositionRecue(positionAvecAge(261, 261, 500, 10)); // nouveau fix
+        confirmMessages.length = 0;
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const apresNouveauFix = confirmMessages.length === 0 && document.getElementById('modal-mobilier-urbain').hidden === false;
+        fermerFormulaireMobilier();
+        masquerBanniere();
+        restaurer();
+        return apresErreur && apresNouveauFix;
+      });
+
+      await verifierAsync('GPS : le formulaire de création indique l\'âge et la précision de la position GPS utilisée (F2)', async () => {
+        const restaurer = largeurMobile();
+        onPositionRecue(positionAvecAge(262, 262, 8000, 12));
+        document.getElementById('bouton-ajouter-mobilier').click();
+        const texte = document.getElementById('mobilier-position-statut').textContent;
+        fermerFormulaireMobilier();
+        restaurer();
+        return /Position GPS/.test(texte) && /8 s/.test(texte) && /12 m/.test(texte);
+      });
+
+      await verifierAsync('GPS : "Recentrer" sur une position ancienne recentre quand même mais prévient (F2)', async () => {
+        onPositionRecue(positionAvecAge(48.90, 2.30, 10 * 60 * 1000, 10));
+        masquerBanniere();
+        map.setView([0, 0], 5, { animate: false });
+        recentrerSurPosition();
+        const centre = map.getCenter();
+        const recentre = Math.abs(centre.lat - 48.90) < 1e-3 && Math.abs(centre.lng - 2.30) < 1e-3;
+        const avertit = banniereVisibleAvec('peu fiable');
+        masquerBanniere();
+        onPositionRecue(positionAvecAge(48.80, 2.16, 0, 10)); // remet une position fraîche pour la suite
+        return recentre && avertit;
+      });
+
+      // --- F7 : plafond du cache des tuiles de carte (calculé sur la zone à couvrir) ---
+      await verifierAsync('service worker : compterTuilesPourZone compte exactement les tuiles du monde entier aux zooms 0 à 2 (le contrôle sait échouer) (F7)', async () => {
+        const monde = { nord: 85.05, sud: -85.05, ouest: -180, est: 179.999 };
+        return compterTuilesPourZone(monde, 0, 2) === 1 + 4 + 16
+          && compterTuilesPourZone(monde, 0, 2) !== compterTuilesPourZone(monde, 0, 3);
+      });
+
+      await verifierAsync('service worker : le plafond de tuiles couvre Viroflay et ses environs sur les zooms 14 à 19, sans être démesuré (F7)', async () => {
+        return CENTRE_COUVERTURE_TUILES[0] === VIROFLAY[0] && CENTRE_COUVERTURE_TUILES[1] === VIROFLAY[1] // aligné sur map.js
+          && PLAFOND_TUILES === compterTuilesPourZone(ZONE_COUVERTURE_TUILES, ZOOM_MIN_PLAFOND, ZOOM_MAX_PLAFOND)
+          && PLAFOND_TUILES >= 8000 && PLAFOND_TUILES <= 25000;
+      });
+
+      await verifierAsync('service worker : purgerCacheTuiles supprime les entrées les plus anciennes au-delà du plafond ; une tuile ré-écrite redevient la plus récente (F7)', async () => {
+        const nomCache = 'test-purge-tuiles-' + Date.now();
+        const cache = await caches.open(nomCache);
+        try {
+          const noms = async () => (await cache.keys()).map((r) => r.url.split('/').pop());
+          for (let i = 1; i <= 7; i++) await cache.put('https://exemple.test/tuile/' + i, new Response('t' + i));
+          const supprimees = await purgerCacheTuiles(cache, 4);
+          const apresPremierePurge = await noms();
+          await cache.put('https://exemple.test/tuile/5', new Response('t5 revue')); // tuile revue : redevient la plus récente
+          await cache.put('https://exemple.test/tuile/8', new Response('t8'));
+          const supprimees2 = await purgerCacheTuiles(cache, 4);
+          const apresSecondePurge = await noms();
+          return supprimees === 3 && JSON.stringify(apresPremierePurge) === JSON.stringify(['4', '5', '6', '7'])
+            && supprimees2 === 1 && JSON.stringify(apresSecondePurge) === JSON.stringify(['6', '7', '5', '8']);
+        } finally {
+          await caches.delete(nomCache);
+        }
+      });
+
+      // --- F8 : stockage persistant, rappel d'export ---
+      await verifierOuIgnorer('stockage : demanderStockagePersistant appelle navigator.storage.persist() et en renvoie le résultat (F8)', async () => {
+        if (!(navigator.storage && navigator.storage.persist)) return { ignorer: 'navigator.storage.persist indisponible dans ce navigateur' };
+        const avaitPropre = Object.prototype.hasOwnProperty.call(navigator.storage, 'persist');
+        const originale = navigator.storage.persist;
+        let appelee = false;
+        navigator.storage.persist = () => { appelee = true; return Promise.resolve(true); };
+        try {
+          const resultat = await demanderStockagePersistant();
+          return appelee && resultat === true;
+        } finally {
+          if (avaitPropre) navigator.storage.persist = originale;
+          else delete navigator.storage.persist;
+        }
+      });
+
+      await verifierAsync('export : un export réussi mémorise sa date (pas un export annulé), et la description compte les objets créés ou modifiés depuis (F8)', async () => {
+        localStorage.removeItem(CLE_DERNIER_EXPORT);
+        const construireOriginal = construireGpkg;
+        const sauvegarderOriginal = sauvegarderFichier;
+        construireGpkg = async () => new ArrayBuffer(0);
+        try {
+          sauvegarderFichier = async () => 'annule';
+          await exporterDonnees();
+          const apresAnnulation = localStorage.getItem(CLE_DERNIER_EXPORT);
+          sauvegarderFichier = async () => 'fichier';
+          await exporterDonnees();
+          const apresSucces = localStorage.getItem(CLE_DERNIER_EXPORT);
+          await viderStore('mobilier_urbain');
+          await viderStore('commerce');
+          viderMarqueurs();
+          await enregistrerMobilierUrbain({ ...mobilierValide('EXP-1'), last_update: new Date(Date.now() + 60000).toISOString() });
+          const description = await descriptionDernierExport();
+          await viderStore('mobilier_urbain');
+          return apresAnnulation === null
+            && !!apresSucces && !isNaN(new Date(apresSucces).getTime())
+            && description.includes('Dernier export') && description.includes('1 objet(s)');
+        } finally {
+          construireGpkg = construireOriginal;
+          sauvegarderFichier = sauvegarderOriginal;
+          localStorage.removeItem(CLE_DERNIER_EXPORT);
+        }
+      });
+
+      await verifierAsync('effacer : la confirmation rappelle la date du dernier export, ou son absence (F8)', async () => {
+        localStorage.removeItem(CLE_DERNIER_EXPORT);
+        confirmReponse = false;
+        confirmMessages.length = 0;
+        await effacerDonnees();
+        confirmReponse = true;
+        return /Aucun export/.test(confirmMessages[0] || '');
+      });
+
+      await verifierAsync('écran Fichier : la ligne d\'information affiche l\'état du stockage et le dernier export (F8)', async () => {
+        await rafraichirInfoStockage();
+        const texte = document.getElementById('info-stockage').textContent;
+        return /Stockage/.test(texte) && /export/i.test(texte);
+      });
+
+      // --- F3 : la bannière d'erreur ne doit jamais recouvrir un contrôle (V3 §16) ---
+      await verifierAsync('mise en page : bannière d\'erreur visible — aucune case du filtre, aucun bouton flottant, aucun champ de formulaire n\'est recouvert, à 375, 768 et 1024 px (F3)', async () => {
+        const problemes = [];
+        for (const largeur of [375, 768, 1024]) {
+          const { iframe, doc } = await chargerIndexSansScripts(largeur);
+          try {
+            const mobile = largeur < 768;
+            doc.getElementById('banniere-erreur-texte').textContent = 'Échec de l\'installation hors-ligne de l\'app — le fonctionnement sans connexion n\'est pas garanti sur cet appareil. Rechargez avec une connexion active pour réessayer.';
+            doc.getElementById('banniere-erreur').hidden = false;
+
+            doc.getElementById('panneau-filtres').hidden = false;
+            const aVerifier = [...doc.querySelectorAll('.case-filtre')].map((c) => ['case « ' + c.dataset.categorie + ' »', c]);
+            if (mobile) aVerifier.push(['bouton Recentrer', doc.getElementById('bouton-recentrer-mobile')]);
+            for (const [nom, element] of aVerifier) {
+              if (!atteignable(doc, element)) problemes.push(`${largeur}px : ${nom}`);
+            }
+            doc.getElementById('panneau-filtres').hidden = true;
+
+            if (mobile) {
+              doc.getElementById('modal-mobilier-urbain').hidden = false;
+              for (const id of ['mobilier-type', 'mobilier-etat', 'mobilier-nombre']) {
+                if (!atteignable(doc, doc.getElementById(id))) problemes.push(`${largeur}px : champ ${id}`);
+              }
+              doc.getElementById('modal-mobilier-urbain').hidden = true;
+            }
+
+            if (!atteignable(doc, doc.getElementById('banniere-erreur-fermer'))) problemes.push(`${largeur}px : croix de fermeture de la bannière`);
+          } finally {
+            iframe.remove();
+          }
+        }
+        if (problemes.length) throw new Error('recouvert ou inaccessible : ' + problemes.join(' ; '));
+        return true;
+      });
+
+      // --- F10 : cohérence harnais / index.html / service worker ---
+      await verifierAsync('cohérence : tout identifiant cherché par app/js/*.js existe dans index.html (et le contrôle sait échouer) (F10)', async () => {
+        const html = await (await fetch('../index.html', { cache: 'no-store' })).text();
+        const docIndex = new DOMParser().parseFromString(html, 'text/html');
+        const idsIndex = new Set([...docIndex.querySelectorAll('[id]')].map((e) => e.id));
+        const sources = {};
+        for (const fichier of FICHIERS_JS_HARNAIS) sources[fichier] = await (await fetch('../js/' + fichier, { cache: 'no-store' })).text();
+        const idsManquants = (ids) => {
+          const manquants = [];
+          for (const [fichier, source] of Object.entries(sources)) {
+            for (const m of source.matchAll(/getElementById\('([^']+)'\)/g)) {
+              if (!ids.has(m[1])) manquants.push(`${fichier} → #${m[1]}`);
+            }
+          }
+          return manquants;
+        };
+        const reels = idsManquants(idsIndex);
+        const sansEffacer = new Set(idsIndex);
+        sansEffacer.delete('bouton-effacer');
+        const controle = idsManquants(sansEffacer); // retirer un identifiant utilisé DOIT être détecté
+        if (reels.length) throw new Error('identifiants absents de index.html : ' + reels.join(', '));
+        return controle.length > 0;
+      });
+
+      await verifierAsync('cohérence : scripts de index.html, de FICHIERS_APP (service worker) et du harnais identiques et dans le même ordre (F10)', async () => {
+        const html = await (await fetch('../index.html', { cache: 'no-store' })).text();
+        const docIndex = new DOMParser().parseFromString(html, 'text/html');
+        const scriptsIndex = [...docIndex.querySelectorAll('script[src]')].map((s) => s.getAttribute('src')).filter((s) => s.startsWith('js/')).map((s) => s.slice(3));
+        const scriptsServiceWorker = FICHIERS_APP.filter((f) => f.startsWith('js/')).map((f) => f.slice(3));
+        const controle = listesIdentiques(scriptsIndex, [...FICHIERS_JS_HARNAIS].reverse()); // un ordre différent DOIT être détecté
+        return listesIdentiques(scriptsIndex, FICHIERS_JS_HARNAIS)
+          && listesIdentiques(scriptsServiceWorker, FICHIERS_JS_HARNAIS)
+          && controle === false;
+      });
+
+      await verifierAsync('cohérence : types de mobilier/commerce et états alignés entre index.html, les listes du code et la validation d\'import (F10)', async () => {
+        const html = await (await fetch('../index.html', { cache: 'no-store' })).text();
+        const docIndex = new DOMParser().parseFromString(html, 'text/html');
+        const textes = (selecteur) => [...docIndex.querySelectorAll(selecteur)].map((o) => o.textContent.trim());
+        const types = textes('#mobilier-type option');
+        const casesFiltre = [...docIndex.querySelectorAll('.case-filtre')].map((c) => c.dataset.categorie).filter((c) => c !== 'Commerce');
+        const alignes = listesIdentiques(Object.keys(FICHIERS_ICONE_MOBILIER), types)
+          && listesIdentiques(CATEGORIES_FILTRE.filter((c) => c !== 'Commerce'), types)
+          && listesIdentiques(casesFiltre, types)
+          && listesIdentiques(COUCHES_MOBILIER.map((c) => c.type), types)
+          && TOUCHES_TYPE_MOBILIER.length === types.length
+          && listesIdentiques(ETATS_MOBILIER, textes('#mobilier-etat option'))
+          && listesIdentiques(TYPES_COMMERCE_CONNUS, textes('#commerce-type option'))
+          && listesIdentiques([...ETATS_COMMERCE].sort(), textes('#commerce-etat option').sort());
+        const controle = listesIdentiques(Object.keys(FICHIERS_ICONE_MOBILIER), types.slice(1)); // un type manquant DOIT être détecté
+        return alignes && controle === false;
+      });
+
+      // --- F14 : icônes maskable ---
+      await verifierAsync('manifest : les icônes "maskable" sont distinctes des icônes "any" et ont des coins opaques (F14)', async () => {
+        const manifeste = await (await fetch('../manifest.json', { cache: 'no-store' })).json();
+        const usages = (i) => (i.purpose || 'any').split(/\s+/);
+        const melange = manifeste.icons.filter((i) => usages(i).includes('any') && usages(i).includes('maskable'));
+        const maskables = manifeste.icons.filter((i) => usages(i).includes('maskable'));
+        const anys = manifeste.icons.filter((i) => usages(i).includes('any'));
+        if (melange.length || !maskables.length || !anys.length) return false;
+        for (const icone of maskables) {
+          const img = await chargerImage('../' + icone.src);
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0);
+          const coins = [[0, 0], [canvas.width - 1, 0], [0, canvas.height - 1], [canvas.width - 1, canvas.height - 1]];
+          if (!coins.every(([x, y]) => ctx.getImageData(x, y, 1, 1).data[3] === 255)) return false;
+        }
+        return true;
+      });
+
+      // --- F15 : ajustement du panneau au viewport visuel (mobile) / bulle PC ---
+      await verifierAsync('interface : repasser en largeur PC retire les styles inline posés par l\'ajustement mobile du viewport (F15)', async () => {
+        const panneau = document.getElementById('modal-mobilier-urbain');
+        panneau.style.top = '37px';
+        panneau.style.bottom = 'auto';
+        panneau.style.height = '123px';
+        const largeurOriginale = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true });
+        ajusterPanneauxMobilesViewport();
+        const propre = panneau.style.top === '' && panneau.style.bottom === '' && panneau.style.height === '';
+        panneau.style.top = '';
+        panneau.style.bottom = '';
+        panneau.style.height = '';
+        Object.defineProperty(window, 'innerWidth', largeurOriginale);
+        return propre;
+      });
+
+      await verifierOuIgnorer('interface : l\'ajustement au viewport mobile retranche la hauteur réelle de la barre d\'onglets (zone sûre iPhone comprise), pas 56 px codés en dur (F15)', async () => {
+        if (!window.innerHeight) return { ignorer: 'window.innerHeight vaut 0 ici (panneau du navigateur non composité) — non testable' };
+        const descripteurVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+        try {
+          Object.defineProperty(window, 'visualViewport', {
+            value: { height: window.innerHeight - 200, offsetTop: 0, addEventListener: () => {}, removeEventListener: () => {} },
+            configurable: true
+          });
+        } catch (e) {
+          return { ignorer: 'window.visualViewport non redéfinissable dans ce navigateur' };
+        }
+        const largeurOriginale = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        Object.defineProperty(window, 'innerWidth', { value: 400, configurable: true });
+        const barre = document.getElementById('barre-onglets-mobile');
+        const panneau = document.getElementById('modal-mobilier-urbain');
+        barre.style.display = 'block';
+        barre.style.height = '90px';
+        ajusterPanneauxMobilesViewport();
+        const resultat = panneau.style.height === (window.innerHeight - 200 - 90) + 'px';
+        panneau.style.top = '';
+        panneau.style.bottom = '';
+        panneau.style.height = '';
+        barre.style.display = '';
+        barre.style.height = '';
+        Object.defineProperty(window, 'innerWidth', largeurOriginale);
+        if (descripteurVV) Object.defineProperty(window, 'visualViewport', descripteurVV);
+        return resultat;
+      });
+
+      await verifierOuIgnorer('interface : une bulle PC laissée ouverte est ramenée dans la fenêtre quand celle-ci rétrécit (F15)', async () => {
+        if (!window.innerHeight) return { ignorer: 'window.innerHeight vaut 0 ici (panneau du navigateur non composité) — non testable' };
+        const largeurOriginale = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true });
+        const panneau = document.getElementById('modal-mobilier-urbain');
+        panneau.hidden = false;
+        panneau.style.setProperty('--popover-left', '5000px');
+        panneau.style.setProperty('--popover-top', '5000px');
+        try {
+          recadrerPanneauxPC();
+          const gauche = parseFloat(panneau.style.getPropertyValue('--popover-left'));
+          const haut = parseFloat(panneau.style.getPropertyValue('--popover-top'));
+          return gauche <= 1024 - 300 - 10 && haut <= window.innerHeight - 10;
+        } finally {
+          panneau.hidden = true;
+          panneau.style.removeProperty('--popover-left');
+          panneau.style.removeProperty('--popover-top');
+          Object.defineProperty(window, 'innerWidth', largeurOriginale);
+        }
+      });
+
+      // --- F9 : une exécution interrompue ne doit jamais se lire comme un succès ---
+      verifier(
+        'résumé final : une exécution interrompue ou vide ne se lit jamais comme un succès (F9)',
+        construireResumeFinal({ ok: 5, total: 5, ignores: 0, interruption: null }) === '5/5 tests OK'
+          && construireResumeFinal({ ok: 5, total: 5, ignores: 0, interruption: 'boom' }).includes('INTERROMPUE')
+          && construireResumeFinal({ ok: 0, total: 0, ignores: 0, interruption: null }).includes('AUCUN TEST')
+      );
     }
 
     async function main() {
+      let interruption = null;
       try {
         await chargerFichiersApp();
         executerTestsPurLogique();
         await executerTestsFonctionnels();
+      } catch (e) {
+        // Relecture V3, F9 : sans ce catch, une exception hors d'un test arrêtait la
+        // suite en silence et le résumé affichait « k/k tests OK ».
+        interruption = e.message;
+        verifier('exécution complète de la suite (aucune exception hors des tests)', false);
+        resultats.push(`       -> exécution interrompue : ${e.message}`);
       } finally {
         // Nettoyage : la connexion doit être fermée AVANT de supprimer la
         // base, sinon la suppression reste bloquée en silence (onblocked)
@@ -2393,10 +3230,10 @@
         });
         localStorage.removeItem(CLE_CODE_APPAREIL_OVERRIDE);
         localStorage.removeItem(CLE_COMPTEUR_LOCAL_OVERRIDE);
+        localStorage.removeItem(CLE_DERNIER_EXPORT_OVERRIDE);
 
         document.getElementById('resultats').textContent =
-          resultats.join('\n') + `\n\n${ok}/${total} tests OK`
-          + (ignores ? ` (+ ${ignores} ignoré(s), cf. SKIP ci-dessus)` : '');
+          resultats.join('\n') + '\n\n' + construireResumeFinal({ ok, total, ignores, interruption });
       }
     }
 

@@ -21,7 +21,9 @@ let dernierTypeMobilier = null;
 function construirePopupMobilier(objet) {
   const commentaireHtml = objet.commentaire ? `<br>${echapperHtml(objet.commentaire)}` : '';
   const uid = echapperAttribut(objet.uid);
-  return `<strong>${echapperHtml(objet.type_objet)}</strong><br>État : ${echapperHtml(objet.etat)}<br>Nombre : ${objet.nombre}${commentaireHtml}<br>`
+  // normaliserNombre : même classe de défaut que le uid (relecture V3, F1) — un
+  // "nombre" non numérique importé ne doit jamais être inséré tel quel dans du HTML.
+  return `<strong>${echapperHtml(objet.type_objet)}</strong><br>État : ${echapperHtml(objet.etat)}<br>Nombre : ${normaliserNombre(objet.nombre)}${commentaireHtml}<br>`
     + `<button data-uid="${uid}" data-action="modifier-mobilier">Modifier</button> `
     + `<button data-uid="${uid}" data-action="supprimer-mobilier">Supprimer</button>`;
 }
@@ -34,7 +36,13 @@ document.getElementById('map').addEventListener('click', (evenement) => {
 });
 
 function afficherMarqueurMobilier(objet) {
+  // Lève si les coordonnées sont invalides : dans ce cas l'éventuel marqueur
+  // précédent du même uid reste en place (relecture V3, F4).
   const marker = L.marker([objet.lat, objet.lon], { icon: iconeMobilier(objet.type_objet, objet.nombre) }).addTo(map);
+  // Un second affichage du même uid (ex. fichier importé contenant deux lignes
+  // identiques) laissait un marqueur fantôme, non supprimable (relecture V3, F4).
+  const precedent = mobilierMarkers[objet.uid];
+  if (precedent) map.removeLayer(precedent);
   marker.bindPopup(construirePopupMobilier(objet));
   marker.categorieFiltre = objet.type_objet;
   if (!categoriesVisibles.has(marker.categorieFiltre)) map.removeLayer(marker);
@@ -53,12 +61,13 @@ function mettreAJourMarqueurMobilier(objet) {
 }
 
 function ouvrirFormulaireMobilier() {
-  if (getDernierePosition()) {
+  if (positionGpsUtilisable()) {
     ouvrirFormulaireMobilierNouveau(null);
     return;
   }
-  // Pas de position GPS récente (PC sans GPS, signal perdu) : repli sur la
-  // sélection manuelle d'un point sur la carte (§6.4bis des spécifications).
+  // Pas de position GPS récente (PC sans GPS, signal perdu, position refusée par
+  // l'utilisateur car peu fiable — relecture V3, F2) : repli sur la sélection
+  // manuelle d'un point sur la carte (§6.4bis des spécifications).
   demanderPositionSurCarte((latlng) => ouvrirFormulaireMobilierNouveau(latlng));
 }
 
@@ -68,13 +77,21 @@ function ouvrirFormulaireMobilierNouveau(positionManuelle) {
   // actif et le prochain clic appliquerait un emplacement à l'objet en cours
   // d'édition au moment de ce clic, pas à celui visé initialement.
   annulerSelectionCarteSiActive();
+  fermerFormulaireCommerceSiOuvert();
   positionManuelleMobilier = positionManuelle;
   uidEnEditionMobilier = null;
   nouvellePositionMobilier = null;
+  // Un formulaire resté masqué (ex. "Modifier l'emplacement" abandonné par un
+  // autre chemin) garde les valeurs de l'objet précédent : sans ce reset, le
+  // formulaire "Nouveau" s'ouvrait pré-rempli et créait un objet avec les
+  // attributs de l'ancien (relecture V3, F5).
+  document.getElementById('form-mobilier-urbain').reset();
   document.getElementById('titre-modal-mobilier').textContent = 'Nouveau mobilier urbain';
   document.getElementById('bouton-enregistrer-mobilier').textContent = 'Enregistrer';
   document.getElementById('bouton-modifier-emplacement-mobilier').hidden = true;
-  document.getElementById('mobilier-position-statut').textContent = '';
+  // Origine de la position utilisée (âge et précision du GPS, ou point choisi sur
+  // la carte) — pour que l'utilisateur puisse juger (relecture V3, F2).
+  document.getElementById('mobilier-position-statut').textContent = descriptionPositionPourFormulaire(positionManuelle);
   const panneau = document.getElementById('modal-mobilier-urbain');
   panneau.hidden = false;
   positionnerPanneauFormulaire(panneau, positionManuelle || getDernierePosition());
@@ -104,17 +121,25 @@ function fermerFormulaireMobilier() {
   reafficherBarresMobiles();
 }
 
+// Un seul formulaire ouvert à la fois (relecture V3, F5) : ouvrir le formulaire
+// mobilier referme celui des commerces, et inversement (fermerFormulaireMobilierSiOuvert
+// dans commerce.js) — jusque-là, deux bulles pouvaient coexister sur PC.
+function fermerFormulaireMobilierSiOuvert() {
+  if (!document.getElementById('modal-mobilier-urbain').hidden) fermerFormulaireMobilier();
+}
+
 async function ouvrirEditionMobilier(uid) {
   annulerSelectionCarteSiActive(); // cf. commentaire dans ouvrirFormulaireMobilierNouveau
   const objets = await listerMobilierUrbain();
   const objet = objets.find((o) => o.uid === uid);
   if (!objet) return;
 
+  fermerFormulaireCommerceSiOuvert();
   uidEnEditionMobilier = uid;
   nouvellePositionMobilier = null;
   document.getElementById('mobilier-type').value = objet.type_objet;
   document.getElementById('mobilier-etat').value = objet.etat;
-  document.getElementById('mobilier-nombre').value = objet.nombre;
+  document.getElementById('mobilier-nombre').value = normaliserNombre(objet.nombre);
   document.getElementById('mobilier-commentaire').value = objet.commentaire || '';
 
   document.getElementById('titre-modal-mobilier').textContent = 'Modifier le mobilier urbain';
@@ -155,7 +180,23 @@ function modifierEmplacementMobilier() {
   );
 }
 
+// Garde anti double soumission (relecture V3, F6) : un double-clic/double-tap sur
+// "Enregistrer", ou une touche Entrée répétée (le bouton a le focus à l'ouverture
+// sur PC, §6.6bis), lançait une seconde exécution qui lisait la base AVANT que la
+// première ait écrit : pas d'alerte de doublon, deux objets au même point.
+let enregistrementMobilierEnCours = false;
+
 async function enregistrerMobilierDepuisFormulaire() {
+  if (enregistrementMobilierEnCours) return;
+  enregistrementMobilierEnCours = true;
+  try {
+    await traiterEnregistrementMobilier();
+  } finally {
+    enregistrementMobilierEnCours = false;
+  }
+}
+
+async function traiterEnregistrementMobilier() {
   const typeObjet = document.getElementById('mobilier-type').value;
   const etat = document.getElementById('mobilier-etat').value;
   const nombre = parseInt(document.getElementById('mobilier-nombre').value, 10) || 1;
@@ -231,6 +272,10 @@ async function enregistrerMobilierDepuisFormulaire() {
       demanderReidentificationAppareil();
       return;
     }
+    if (erreur && erreur.message === 'Compteur local invalide') {
+      alert('Compteur de numérotation local illisible — cette saisie n\'a PAS été sauvegardée. Exportez vos données puis contactez le développement avant de continuer (risque de numéros en double).');
+      return;
+    }
     alert('Échec de l\'enregistrement — cette saisie n\'a PAS été sauvegardée. Réessayez.');
   }
 }
@@ -259,7 +304,20 @@ async function supprimerMobilier(uid) {
 async function chargerMobilierExistant() {
   try {
     const objets = await listerMobilierUrbain();
-    objets.forEach(afficherMarqueurMobilier);
+    // Un objet invalide (ex. coordonnées NaN issues d'un import) ne doit pas
+    // empêcher l'affichage de tous les suivants à chaque démarrage (relecture V3, F4).
+    let nonAffiches = 0;
+    for (const objet of objets) {
+      try {
+        afficherMarqueurMobilier(objet);
+      } catch (erreurObjet) {
+        nonAffiches++;
+        console.error('Mobilier urbain non affichable :', objet && objet.uid, erreurObjet);
+      }
+    }
+    if (nonAffiches) {
+      afficherBanniereErreur(`${nonAffiches} mobilier(s) urbain(s) enregistré(s) sur cet appareil n'ont pas pu être affichés (données invalides, probablement issues d'un import) — les autres sont affichés normalement.`);
+    }
   } catch (erreur) {
     console.error('Échec du chargement du mobilier urbain existant :', erreur);
     afficherBanniereErreur('Impossible de charger les mobiliers urbains déjà enregistrés sur cet appareil — ne continuez pas la saisie sans vérifier ce problème.');

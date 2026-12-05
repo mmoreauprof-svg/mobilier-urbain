@@ -14,9 +14,78 @@
 // en cache (même symptôme que le cache HTTP du navigateur, déjà rencontré plusieurs
 // fois en développement).
 
-const VERSION = 'v11';
+const VERSION = 'v12';
 const CACHE_APP = `mobilier-urbain-app-${VERSION}`;
 const CACHE_TUILES = 'mobilier-urbain-tuiles';
+
+// Plafond du cache des tuiles de carte (relecture V3, F7) : sans limite, le cache
+// grossissait indéfiniment (une exploration à fort zoom hors de la zone de
+// travail), alors qu'il partage le quota du navigateur avec IndexedDB — où se
+// trouvent les relevés. Le plafond n'est pas un chiffre arbitraire : c'est le
+// NOMBRE DE TUILES NÉCESSAIRES pour couvrir Viroflay et ses environs proches à
+// tous les zooms utiles (14 à 19), calculé ci-dessous. Au-delà, les tuiles les
+// plus anciennement chargées sont supprimées en premier ; une tuile revue en
+// ligne redevient « récente ». Valeurs à ajuster ici si la zone de travail change.
+const CENTRE_COUVERTURE_TUILES = [48.8032, 2.1673]; // identique à VIROFLAY (map.js)
+const RAYON_COUVERTURE_M = 2500; // Viroflay (~2,7 km²) + environs proches : carré de ~5 km de côté
+const ZOOM_MIN_PLAFOND = 14;
+const ZOOM_MAX_PLAFOND = 19; // maxZoom de la carte (map.js)
+const INTERVALLE_PURGE_TUILES = 100; // la purge (coûteuse : lecture de toutes les clés) n'est lancée qu'une écriture sur 100
+
+// Numéro de tuile OSM (schéma « slippy map ») contenant un point, à un zoom donné.
+function numeroTuile(latitude, longitude, zoom) {
+  const n = 2 ** zoom;
+  const x = Math.floor(((longitude + 180) / 360) * n);
+  const latitudeRad = (latitude * Math.PI) / 180;
+  const y = Math.floor(((1 - Math.log(Math.tan(latitudeRad) + 1 / Math.cos(latitudeRad)) / Math.PI) / 2) * n);
+  return { x, y };
+}
+
+// Rectangle (nord/sud/ouest/est, en degrés) autour d'un centre, à `rayonM` mètres de chaque côté.
+function zoneAutour(centre, rayonM) {
+  const degresLatitude = rayonM / 111320;
+  const degresLongitude = rayonM / (111320 * Math.cos((centre[0] * Math.PI) / 180));
+  return {
+    nord: centre[0] + degresLatitude,
+    sud: centre[0] - degresLatitude,
+    ouest: centre[1] - degresLongitude,
+    est: centre[1] + degresLongitude
+  };
+}
+
+// Nombre de tuiles à charger pour couvrir entièrement une zone, tous zooms de
+// `zoomMin` à `zoomMax` compris.
+function compterTuilesPourZone(zone, zoomMin, zoomMax) {
+  let total = 0;
+  for (let zoom = zoomMin; zoom <= zoomMax; zoom++) {
+    const nordOuest = numeroTuile(zone.nord, zone.ouest, zoom);
+    const sudEst = numeroTuile(zone.sud, zone.est, zoom);
+    total += (sudEst.x - nordOuest.x + 1) * (sudEst.y - nordOuest.y + 1);
+  }
+  return total;
+}
+
+const ZONE_COUVERTURE_TUILES = zoneAutour(CENTRE_COUVERTURE_TUILES, RAYON_COUVERTURE_M);
+const PLAFOND_TUILES = compterTuilesPourZone(ZONE_COUVERTURE_TUILES, ZOOM_MIN_PLAFOND, ZOOM_MAX_PLAFOND);
+
+function nombreTuilesAPurger(nombreEntrees, plafond) {
+  return Math.max(0, nombreEntrees - plafond);
+}
+
+// Supprime les entrées les plus anciennes au-delà du plafond. Cache.keys() renvoie
+// les entrées dans l'ordre d'ajout, et une écriture sur une URL déjà présente la
+// replace en dernière position (vérifié par un test) : le début de la liste est donc
+// bien « chargée le moins récemment ».
+async function purgerCacheTuiles(cache, plafond) {
+  const cles = await cache.keys();
+  const aSupprimer = nombreTuilesAPurger(cles.length, plafond);
+  for (let i = 0; i < aSupprimer; i++) {
+    await cache.delete(cles[i]);
+  }
+  return aSupprimer;
+}
+
+let ecrituresTuilesDepuisPurge = 0;
 
 const FICHIERS_APP = [
   '.',
@@ -47,6 +116,8 @@ const FICHIERS_APP = [
   'icons/app-icon-180.png',
   'icons/app-icon-192.png',
   'icons/app-icon-512.png',
+  'icons/app-icon-maskable-192.png',
+  'icons/app-icon-maskable-512.png',
   'icons/banc.svg',
   'icons/corbeille.svg',
   'icons/distributeur-sacs.svg',
@@ -96,6 +167,9 @@ self.addEventListener('activate', (evenement) => {
           .filter((nom) => nom !== CACHE_APP && nom !== CACHE_TUILES)
           .map((nom) => caches.delete(nom))
       ))
+      .then(() => caches.open(CACHE_TUILES))
+      .then((cache) => purgerCacheTuiles(cache, PLAFOND_TUILES)) // ramène au plafond un cache déjà trop gros
+      .catch((erreur) => console.warn('Purge du cache de tuiles impossible :', erreur)) // ne doit jamais faire échouer l'activation
       .then(() => self.clients.claim())
   );
 });
@@ -123,7 +197,13 @@ self.addEventListener('fetch', (evenement) => {
       fetch(evenement.request)
         .then((reponse) => {
           const copie = reponse.clone();
-          caches.open(CACHE_TUILES).then((cache) => cache.put(evenement.request, copie));
+          caches.open(CACHE_TUILES).then((cache) => cache.put(evenement.request, copie).then(() => {
+            ecrituresTuilesDepuisPurge++;
+            if (ecrituresTuilesDepuisPurge >= INTERVALLE_PURGE_TUILES) {
+              ecrituresTuilesDepuisPurge = 0;
+              return purgerCacheTuiles(cache, PLAFOND_TUILES);
+            }
+          })).catch((erreur) => console.warn('Mise en cache d\'une tuile impossible :', erreur));
           return reponse;
         })
         .catch(() => caches.match(evenement.request))

@@ -26,13 +26,43 @@ function ouvrirBaseDeDonnees() {
 
 const basePromise = ouvrirBaseDeDonnees();
 
-async function enregistrerDansStore(nomStore, objet) {
-  const db = await basePromise;
+// Relecture V3 du 05/12 (F11) : une transaction peut être avortée (échec de
+// commit, quota dépassé) SANS qu'aucune requête ne signale d'erreur — seul
+// l'événement "abort" se produit. Sans l'écouter, la promesse restait en
+// attente indéfiniment : formulaire figé, aucun message, et le filet
+// "unhandledrejection" ne se déclenchait pas (aucun rejet).
+function attendreTransaction(transaction) {
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(nomStore, 'readwrite');
-    transaction.objectStore(nomStore).put(objet);
     transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
+    transaction.onerror = (evenement) => {
+      const erreurRequete = evenement && evenement.target && evenement.target.error;
+      reject(erreurRequete || transaction.error || new Error('Erreur IndexedDB'));
+    };
+    transaction.onabort = () => reject(transaction.error || new Error('Transaction IndexedDB avortée'));
+  });
+}
+
+// Exécute `action(transaction)` dans UNE transaction. Si l'action lève une
+// exception (ex. DataError : objet sans uid), la transaction est explicitement
+// avortée — sinon IndexedDB validerait les opérations déjà demandées
+// (ex. un clear() suivi d'un put() invalide viderait quand même la base).
+async function executerTransaction(nomsStores, mode, action) {
+  const db = await basePromise;
+  const transaction = db.transaction(nomsStores, mode);
+  const fin = attendreTransaction(transaction);
+  try {
+    action(transaction);
+  } catch (erreur) {
+    fin.catch(() => {}); // le rejet de "fin" (suite à abort) est déjà porté par l'exception relancée
+    try { transaction.abort(); } catch (e) { /* déjà terminée */ }
+    throw erreur;
+  }
+  return fin;
+}
+
+function enregistrerDansStore(nomStore, objet) {
+  return executerTransaction(nomStore, 'readwrite', (transaction) => {
+    transaction.objectStore(nomStore).put(objet);
   });
 }
 
@@ -43,27 +73,42 @@ async function listerStore(nomStore) {
     const requete = transaction.objectStore(nomStore).getAll();
     requete.onsuccess = () => resolve(requete.result);
     requete.onerror = () => reject(requete.error);
+    transaction.onabort = () => reject(transaction.error || new Error('Transaction IndexedDB avortée'));
   });
 }
 
-async function supprimerDeStore(nomStore, uid) {
-  const db = await basePromise;
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(nomStore, 'readwrite');
+function supprimerDeStore(nomStore, uid) {
+  return executerTransaction(nomStore, 'readwrite', (transaction) => {
     transaction.objectStore(nomStore).delete(uid);
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
   });
 }
 
-async function viderStore(nomStore) {
-  const db = await basePromise;
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(nomStore, 'readwrite');
+function viderStore(nomStore) {
+  return executerTransaction(nomStore, 'readwrite', (transaction) => {
     transaction.objectStore(nomStore).clear();
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
   });
+}
+
+// Écriture d'un lot dans plusieurs stores en UNE transaction : tout ou rien
+// (relecture V3, F4). `contenus` = { nomStore: [objets] }. Avec `vider: true`,
+// chaque store est vidé dans la même transaction avant l'écriture (« Remplacer »
+// à l'import) — un objet invalide ne laisse alors plus une base vidée à moitié
+// remplie : la transaction entière est annulée, l'ancien contenu reste intact.
+function ecrireLotStores(contenus, { vider = false } = {}) {
+  const noms = Object.keys(contenus);
+  return executerTransaction(noms, 'readwrite', (transaction) => {
+    for (const nom of noms) {
+      const store = transaction.objectStore(nom);
+      if (vider) store.clear();
+      for (const objet of contenus[nom]) store.put(objet);
+    }
+  });
+}
+
+function viderStores(noms) {
+  const contenus = {};
+  noms.forEach((nom) => { contenus[nom] = []; });
+  return ecrireLotStores(contenus, { vider: true });
 }
 
 function enregistrerMobilierUrbain(objet) {
@@ -81,3 +126,20 @@ function enregistrerCommerce(objet) {
 function listerCommerces() {
   return listerStore('commerce');
 }
+
+// Stockage persistant (relecture V3, F8) : les relevés n'existent que sur
+// l'appareil (§2 : pas de backend) — sans cette demande, le navigateur peut les
+// purger sous pression de stockage (et Safari iOS après une période
+// d'inactivité pour un site non installé). Renvoie true/false (accordé ou non),
+// ou null si le navigateur ne propose pas cette API. Sans effet de bord visible :
+// Chrome décide seul (installation, usage), Firefox peut afficher une demande.
+async function demanderStockagePersistant() {
+  if (!(navigator.storage && navigator.storage.persist)) return null;
+  try {
+    return await navigator.storage.persist();
+  } catch (e) {
+    return false;
+  }
+}
+
+demanderStockagePersistant();

@@ -48,6 +48,45 @@ function ouvrirEcranFichier() {
   annulerSelectionCarteSiActive(); // cf. map.js — même risque que pour les panneaux mobilier/commerce
   document.getElementById('ecran-fichier').hidden = false;
   definirOngletActif('fichier');
+  rafraichirInfoStockage();
+}
+
+function formaterMegaOctets(octets) {
+  return (octets / (1024 * 1024)).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' Mo';
+}
+
+// Ligne d'information de l'écran Fichier (relecture V3, F8 et F7) : état de la
+// persistance du stockage, espace utilisé (permet de vérifier sur le terrain si
+// le cache des tuiles de carte pèse trop, cf. F7) et date du dernier export.
+async function rafraichirInfoStockage() {
+  const element = document.getElementById('info-stockage');
+  if (!element) return;
+  const morceaux = [];
+
+  // persisted() d'abord (sans effet de bord) ; persist() seulement si ce n'est pas
+  // déjà accordé — Chrome peut l'accorder plus tard (app installée, usage).
+  let persistant = null;
+  try {
+    if (navigator.storage && navigator.storage.persisted) persistant = await navigator.storage.persisted();
+  } catch (e) { /* on retente via persist() ci-dessous */ }
+  if (persistant !== true) persistant = await demanderStockagePersistant();
+  if (persistant === true) morceaux.push('Stockage : persistant (protégé contre la purge automatique)');
+  else if (persistant === false) morceaux.push('Stockage : non garanti — le navigateur peut purger les données locales, exportez régulièrement');
+  else morceaux.push('Stockage : persistance non vérifiable sur ce navigateur');
+
+  try {
+    if (navigator.storage && navigator.storage.estimate) {
+      const { usage, quota } = await navigator.storage.estimate();
+      if (usage !== undefined && quota) morceaux.push(`Espace utilisé : ${formaterMegaOctets(usage)} sur ${formaterMegaOctets(quota)}`);
+    }
+  } catch (e) { /* estimation indisponible : ligne simplement omise */ }
+
+  try {
+    morceaux.push(await descriptionDernierExport());
+  } catch (e) {
+    morceaux.push('Dernier export : information indisponible');
+  }
+  element.textContent = morceaux.join(' · ');
 }
 
 function fermerEcranFichier() {
@@ -136,20 +175,57 @@ rendreDeplacable(document.getElementById('modal-commerce'), document.getElementB
 // (calé sur window.innerHeight via CSS) peut se retrouver partiellement masqué.
 // On ne touche au panneau que si l'écart est net (>40px), pour ignorer les
 // petites variations et revenir proprement au CSS normal sinon.
+function reinitialiserStylesViewport(panneau) {
+  panneau.style.top = '';
+  panneau.style.bottom = '';
+  panneau.style.height = '';
+}
+
 function ajusterPanneauxMobilesViewport() {
-  if (estAffichagePC() || !window.visualViewport) return;
+  // Largeur PC : les styles inline posés en mode mobile ne doivent pas survivre à
+  // un changement de largeur de fenêtre — ils primeraient sur les variables
+  // --popover-* de la bulle PC (relecture V3, F15).
+  if (estAffichagePC()) {
+    document.querySelectorAll('.panneau-formulaire').forEach(reinitialiserStylesViewport);
+    return;
+  }
+  if (!window.visualViewport) return;
   const vv = window.visualViewport;
   const reduit = (window.innerHeight - vv.height) > 40;
+  // Hauteur RÉELLE de la barre d'onglets, zone sûre iPhone (barre d'accueil) comprise :
+  // 56 px codés en dur ignoraient cette zone et laissaient le bas du panneau passer
+  // sous la barre (relecture V3, F15).
+  const barre = document.getElementById('barre-onglets-mobile');
+  const hauteurBarre = barre ? barre.getBoundingClientRect().height : 56;
   document.querySelectorAll('.panneau-formulaire').forEach((panneau) => {
     if (reduit) {
       panneau.style.top = vv.offsetTop + 'px';
       panneau.style.bottom = 'auto';
-      panneau.style.height = (vv.height - 56) + 'px';
+      panneau.style.height = (vv.height - hauteurBarre) + 'px';
     } else {
-      panneau.style.top = '';
-      panneau.style.bottom = '';
-      panneau.style.height = '';
+      reinitialiserStylesViewport(panneau);
     }
+  });
+}
+
+// Bulle PC : sa position est calculée une seule fois à l'ouverture
+// (positionnerPanneauFormulaire) — si la fenêtre rétrécit pendant qu'elle est
+// ouverte, elle est ramenée dans les limites SANS la réancrer (une position
+// choisie par glisser-déposer est conservée) — relecture V3, F15.
+function recadrerPanneauxPC() {
+  if (!estAffichagePC()) return;
+  const marge = 10;
+  const largeur = 300; // même valeur que positionnerPanneauFormulaire
+  document.querySelectorAll('#modal-mobilier-urbain, #modal-commerce').forEach((panneau) => {
+    if (panneau.hidden) return;
+    let gauche = parseFloat(panneau.style.getPropertyValue('--popover-left'));
+    let haut = parseFloat(panneau.style.getPropertyValue('--popover-top'));
+    if (Number.isNaN(gauche) || Number.isNaN(haut)) return;
+    const hauteur = panneau.getBoundingClientRect().height || 340;
+    gauche = Math.max(marge, Math.min(gauche, window.innerWidth - largeur - marge));
+    haut = Math.max(marge, Math.min(haut, window.innerHeight - hauteur - marge));
+    panneau.style.setProperty('--popover-left', gauche + 'px');
+    panneau.style.setProperty('--popover-top', haut + 'px');
   });
 }
 
@@ -157,6 +233,10 @@ if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', ajusterPanneauxMobilesViewport);
   window.visualViewport.addEventListener('scroll', ajusterPanneauxMobilesViewport);
 }
+window.addEventListener('resize', () => {
+  recadrerPanneauxPC();
+  ajusterPanneauxMobilesViewport();
+});
 
 // --- Raccourcis clavier, PC uniquement (demande du 23/08, §C) ---
 // N'agissent jamais si le focus est dans un champ texte/liste/commentaire —

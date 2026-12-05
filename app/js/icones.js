@@ -23,13 +23,17 @@ function construireIcone(url) {
 
 function iconeMobilier(typeObjet, nombre) {
   const url = FICHIERS_ICONE_MOBILIER[typeObjet];
-  if (!nombre || nombre <= 1) {
+  // normaliserNombre : le badge est inséré dans du HTML — une valeur non
+  // numérique (fichier .gpkg importé réédité à la main) y exécutait du code
+  // sans aucun clic (relecture V3, F1).
+  const quantite = normaliserNombre(nombre);
+  if (quantite <= 1) {
     return construireIcone(url);
   }
   // Badge de quantité (§6.1 des spécifications) : nécessite un divIcon (HTML)
   // pour superposer un nombre dynamique, une image seule (L.icon) ne le permet pas.
   return L.divIcon({
-    html: `<img src="${url}" width="32" height="40"><span class="badge-nombre">${nombre}</span>`,
+    html: `<img src="${url}" width="32" height="40"><span class="badge-nombre">${quantite}</span>`,
     className: 'icone-mobilier-avec-badge',
     iconSize: [32, 40],
     iconAnchor: [16, 40],
